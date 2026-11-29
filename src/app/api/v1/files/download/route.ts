@@ -12,6 +12,44 @@ import {
 import { r2CreateSignedDownloadUrl } from "@/lib/r2-s3"
 import { rejectDisallowedBucketDeliveryOrigin } from "@/lib/bucket-delivery-origin-guard"
 
+const contentTypesByExtension: Record<string, string> = {
+  mp4: "video/mp4",
+  m4v: "video/x-m4v",
+  mov: "video/quicktime",
+  webm: "video/webm",
+  mkv: "video/x-matroska",
+  avi: "video/x-msvideo",
+  "3gp": "video/3gpp",
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  aac: "audio/aac",
+  wav: "audio/wav",
+  flac: "audio/flac",
+  ogg: "audio/ogg",
+  opus: "audio/opus",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  gif: "image/gif",
+  avif: "image/avif",
+  heic: "image/heic",
+  heif: "image/heif",
+  tif: "image/tiff",
+  tiff: "image/tiff",
+  bmp: "image/bmp",
+  pdf: "application/pdf",
+  txt: "text/plain; charset=utf-8",
+  csv: "text/csv; charset=utf-8",
+  json: "application/json",
+  zip: "application/zip",
+}
+
+const contentTypeForKey = (key: string) => {
+  const extension = key.split(".").pop()?.toLowerCase() ?? ""
+  return contentTypesByExtension[extension]
+}
+
 export async function GET(request: Request) {
   const url = new URL(request.url)
   const projectId = projectIdFromUrl(request)
@@ -54,6 +92,9 @@ export async function GET(request: Request) {
         url.searchParams.get("download") === "1"
           ? requestedDownloadName || resolvedKey.split("/").pop() || resolvedKey
           : undefined,
+      // Older objects can have no stored Content-Type. Sign a response MIME
+      // type for known formats so range requests work in native media players.
+      contentType: contentTypeForKey(resolvedKey),
     }
   )
   // This audit write is not part of authorizing or signing the object. Queue it
