@@ -84,13 +84,15 @@ function buildSslConfig(): false | {
 }
 
 function getPoolMax(): number {
+  if (process.env.NODE_ENV === "production") {
+    // Only explicitly configured web deployments use a second connection.
+    return getEnv("POSTGRES_WEB_POOL_MAX")?.trim() === "2" ? 2 : 1
+  }
   const raw = getEnv("POSTGRES_POOL_MAX")
   const parsed = raw ? Number(raw) : NaN
   if (Number.isFinite(parsed) && parsed > 0) {
-    return process.env.NODE_ENV === "production" ? 1 : Math.max(1, Math.floor(parsed))
+    return Math.max(1, Math.floor(parsed))
   }
-  // Each serverless instance owns one process-local pool, so production stays
-  // at one client even when an oversized pool setting is present.
   return 1
 }
 
@@ -112,7 +114,13 @@ let slowQueryWindowStartedAt = 0
 let suppressedSlowQueryCount = 0
 const slowQueriesByFingerprint = new Map<string, { calls: number; maxDurationMs: number }>()
 
-function reportSlowQuery(durationMs: number, pool: Pool, waitingAtStart: number, queryText: string) {
+function reportSlowQuery(
+  durationMs: number,
+  pool: Pool,
+  waitingAtStart: number,
+  queryText: string,
+  acquisitionMs?: number,
+) {
   if (durationMs < getSlowQueryThresholdMs()) return
   const now = Date.now()
   const fingerprint = createHash("sha256").update(queryText).digest("hex").slice(0, 12)
@@ -130,6 +138,9 @@ function reportSlowQuery(durationMs: number, pool: Pool, waitingAtStart: number,
 
   console.warn("[postgres] slow query summary", {
     durationMs: Math.round(durationMs),
+    acquisitionMs: Math.round(acquisitionMs ?? durationMs),
+    executionMs: acquisitionMs === undefined ? undefined : Math.round(durationMs - acquisitionMs),
+    acquired: acquisitionMs !== undefined,
     suppressedSlowQueries: suppressedSlowQueryCount,
     slowQueries: [...slowQueriesByFingerprint.entries()]
       .map(([queryFingerprint, summary]) => ({ queryFingerprint, ...summary }))
@@ -147,14 +158,13 @@ function reportSlowQuery(durationMs: number, pool: Pool, waitingAtStart: number,
   slowQueriesByFingerprint.clear()
 }
 
-function attachPoolErrorHandler(pool: Pool) {
-  // Prevent process crashes from idle client errors (e.g. server terminating connections).
+function attachPoolErrorHandler(pool: Pool, name: string) {
+  // pg has already removed the failed idle client. Keep the pool and its queue.
   pool.on("error", (error) => {
-    console.error("Postgres pool error:", error)
-    if (global.__drivePgPool === pool) {
-      global.__drivePgPool = undefined
-    }
-    pool.end().catch(() => {})
+    console.error(`Postgres ${name} pool connection error`, {
+      name: error.name,
+      code: "code" in error ? error.code : undefined,
+    })
   })
 }
 
@@ -167,45 +177,71 @@ function isTransientConnectionError(error: unknown): boolean {
 
   return (
     code === "ECONNRESET" ||
+    code === "ECONNREFUSED" ||
+    code === "EAI_AGAIN" ||
     code === "ETIMEDOUT" ||
     code === "EPIPE" ||
     code === "57P01" || // admin_shutdown
     code === "57P02" || // crash_shutdown
     code === "57P03" || // cannot_connect_now
-    normalizedMessage.includes("timeout exceeded when trying to connect") ||
-    normalizedMessage.includes("connection timeout") ||
     normalizedMessage.includes("connection terminated unexpectedly") ||
     normalizedMessage.includes("terminating connection due to administrator command") ||
     normalizedMessage.includes("{:shutdown, :db_termination}")
   )
 }
 
+async function withPoolClient<T>(
+  pool: Pool,
+  operation: (client: PoolClient, discard: () => void) => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect()
+  let discardClient = false
+  const discard = () => { discardClient = true }
+  client.on("error", discard)
+  try {
+    return await operation(client, discard)
+  } finally {
+    client.removeListener("error", discard)
+    client.release(discardClient)
+  }
+}
+
 export async function queryDb<T extends QueryResultRow = QueryResultRow>(
   text: string,
-  params?: readonly unknown[]
+  params?: readonly unknown[],
+  options?: { retryReadOnDisconnect?: boolean },
 ) {
+  let dispatched = false
   const attempt = async () => {
     const pool = getDbPool()
     const startedAt = performance.now()
     const waitingAtStart = pool.waitingCount
+    let acquisitionMs: number | undefined
     try {
-      return await pool.query<T>(text, params as unknown[] | undefined)
+      return await withPoolClient(pool, async (client, discard) => {
+        acquisitionMs = performance.now() - startedAt
+        dispatched = true
+        try {
+          return await client.query<T>(text, params as unknown[] | undefined)
+        } catch (error) {
+          if (isTransientConnectionError(error)) discard()
+          throw error
+        }
+      })
     } finally {
-      reportSlowQuery(performance.now() - startedAt, pool, waitingAtStart, text)
+      reportSlowQuery(performance.now() - startedAt, pool, waitingAtStart, text, acquisitionMs)
     }
   }
 
   try {
     return await attempt()
   } catch (error) {
-    if (!isTransientConnectionError(error)) {
+    // A lost reply can hide a committed write. Only known reads may retry
+    // after dispatch, and a timeout waiting for a pool slot is not retried.
+    if (!isTransientConnectionError(error) ||
+      (dispatched && options?.retryReadOnDisconnect !== true)) {
       throw error
     }
-
-    const existing = global.__drivePgPool
-    global.__drivePgPool = undefined
-    await existing?.end().catch(() => {})
-
     return attempt()
   }
 }
@@ -223,54 +259,45 @@ export async function withDbAdvisoryLock<T>(namespace: string, resource: string,
       max: 1,
     })
     global.__drivePgAdvisoryLockPool = pool
-    pool.on("error", (error) => {
-      console.error("Postgres advisory-lock pool error:", error)
-      if (global.__drivePgAdvisoryLockPool === pool) {
-        global.__drivePgAdvisoryLockPool = undefined
-      }
-      pool.end().catch(() => {})
-    })
+    attachPoolErrorHandler(pool, "advisory-lock")
   }
   // Advisory locks may span slow Cloudflare calls. Reserve their connection
   // separately so those waits cannot consume the dashboard query pool.
-  const client = await global.__drivePgAdvisoryLockPool.connect()
-  let transactionOpen = false
-  try {
+  return withPoolClient(global.__drivePgAdvisoryLockPool, async (client, discard) => {
     // Supabase's port 6543 is a transaction pooler. Session advisory locks can
     // outlive the client that acquired them because the backend session is
     // returned to Supavisor, leaving a phantom lock behind. Keep a dedicated
     // read-only transaction open so the lock is pinned to one backend and is
     // released automatically even if the operation or connection fails.
     await client.query(`begin read only`)
-    transactionOpen = true
-    if (options.wait === false) {
-      const result = await client.query<{ locked: boolean }>(`select pg_try_advisory_xact_lock(hashtext($1), hashtext($2)) as locked`, [namespace, resource])
-      if (!result.rows[0]?.locked) {
-        throw Object.assign(new Error("A Cloudflare Worker operation is already running; wait for it to finish, then refresh status"), { code: "DRIVE_ADVISORY_LOCK_BUSY" })
+    try {
+      if (options.wait === false) {
+        const result = await client.query<{ locked: boolean }>(`select pg_try_advisory_xact_lock(hashtext($1), hashtext($2)) as locked`, [namespace, resource])
+        if (!result.rows[0]?.locked) {
+          throw Object.assign(new Error("A Cloudflare Worker operation is already running; wait for it to finish, then refresh status"), { code: "DRIVE_ADVISORY_LOCK_BUSY" })
+        }
+      } else {
+        await client.query(`select pg_advisory_xact_lock(hashtext($1), hashtext($2))`, [namespace, resource])
       }
-    } else {
-      await client.query(`select pg_advisory_xact_lock(hashtext($1), hashtext($2))`, [namespace, resource])
+      return await operation()
+    } finally {
+      await client.query(`rollback`).catch(discard)
     }
-    return await operation()
-  } finally {
-    if (transactionOpen) await client.query(`rollback`).catch(() => undefined)
-    client.release()
-  }
+  })
 }
 
 export async function withDbTransaction<T>(operation: (client: PoolClient) => Promise<T>) {
-  const client = await getDbPool().connect()
-  try {
-    await client.query("begin")
-    const result = await operation(client)
-    await client.query("commit")
-    return result
-  } catch (error) {
-    await client.query("rollback").catch(() => undefined)
-    throw error
-  } finally {
-    client.release()
-  }
+  return withPoolClient(getDbPool(), async (client, discard) => {
+    try {
+      await client.query("begin")
+      const result = await operation(client)
+      await client.query("commit")
+      return result
+    } catch (error) {
+      await client.query("rollback").catch(discard)
+      throw error
+    }
+  })
 }
 
 export function isPostgresConfigured(): boolean {
@@ -291,15 +318,14 @@ export function getDbPool(): Pool {
       idleTimeoutMillis: 30_000,
       max: getPoolMax(),
     })
-    attachPoolErrorHandler(global.__drivePgPool)
+    attachPoolErrorHandler(global.__drivePgPool, "web")
   }
 
   return global.__drivePgPool
 }
 
 async function ensureConcurrentIndexes(resource: string, indexes: readonly { name: string; sql: string }[]) {
-  await withDbAdvisoryLock("drive-schema-index", resource, async () => {
-    const client = await getDbPool().connect()
+  await withDbAdvisoryLock("drive-schema-index", resource, () => withPoolClient(getDbPool(), async (client, discard) => {
     try {
       await client.query("set search_path to public, extensions")
       for (const index of indexes) {
@@ -314,10 +340,9 @@ async function ensureConcurrentIndexes(resource: string, indexes: readonly { nam
         await client.query(index.sql)
       }
     } finally {
-      await client.query("reset search_path").catch(() => undefined)
-      client.release()
+      await client.query("reset search_path").catch(discard)
     }
-  })
+  }))
 }
 
 export async function ensureDriveSchema(): Promise<void> {

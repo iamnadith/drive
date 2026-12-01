@@ -68,6 +68,7 @@ export async function getStorageDeliveryContext(bucketName: string): Promise<Del
   const { rows: [row] } = await queryDb<{ revision: string; settings: DeliverySnapshot | null }>(
     readDeliveryContext,
     [bucketName, cached?.revision ?? null],
+    { retryReadOnDisconnect: true },
   )
   if (!row) {
     deliveryContexts.delete(bucketName)
