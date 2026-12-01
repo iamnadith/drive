@@ -82,10 +82,12 @@ test("shared bucket access and delivery rules are isolated by Cloudflare account
   const projectsStore = read("src/lib/projects-store.ts")
   const db = read("src/lib/db.ts")
   const storageRoute = read("src/app/storage/[bucket]/[...key]/route.ts")
+  const deliveryContext = read("src/lib/storage-delivery-context.ts")
   assert.match(db, /account_id uuid references drive_accounts\(id\)/i)
   assert.match(projectsStore, /where assignment\.account_id = \$1 and assignment\.bucket_name = \$2/i)
   assert.match(projectsStore, /where a\.account_id = \$1 and a\.bucket_name = \$2/i)
-  assert.match(storageRoute, /listProjectsUsingBucket\(active\.id, bucket\)/)
+  assert.match(deliveryContext, /assignment\.account_id = account\.id and assignment\.bucket_name = \$1/i)
+  assert.match(storageRoute, /listProjectsUsingBucket\(delivery\.accountId, bucket\)/)
   assert.match(storageRoute, /authorizeProjectRequest\(request, candidate\.projectId, "read"\)/)
 })
 

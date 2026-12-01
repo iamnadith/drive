@@ -39,9 +39,20 @@ export async function HEAD(
   const originRejection = await rejectDisallowedBucketDeliveryOrigin(request, r2.bucketName)
   if (originRejection) return new Response(null, { status: originRejection.status })
 
-  const head = await r2HeadObject(r2.config, r2.bucketName, key).catch(() => null)
-  if (!head) {
-    return new Response(null, { status: 404 })
+  let head: Awaited<ReturnType<typeof r2HeadObject>>
+  try {
+    head = await r2HeadObject(r2.config, r2.bucketName, key)
+  } catch (error) {
+    const failure = error as { name?: string; $metadata?: { httpStatusCode?: number } } | null
+    const missing = failure?.name !== "NoSuchBucket" && (
+      failure?.$metadata?.httpStatusCode === 404 ||
+      failure?.name === "NotFound" ||
+      failure?.name === "NoSuchKey"
+    )
+    return new Response(null, {
+      status: missing ? 404 : 502,
+      headers: { "Cache-Control": "no-store" },
+    })
   }
 
   // Build this as a Headers instance so the conditional metadata fields are

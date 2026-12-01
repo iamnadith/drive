@@ -1,7 +1,5 @@
 import { NextResponse } from "next/server"
-import { getAllAccounts } from "@/lib/accounts-store"
-import { getBucketDeliverySettings } from "@/lib/bucket-delivery-settings-store"
-import { getEffectiveBucketMediaOrigins } from "@/lib/bucket-delivery-settings-service"
+import { getStorageDeliveryContext } from "@/lib/storage-delivery-context"
 import { authorizeProjectRequest, projectIdFromUrl } from "@/lib/project-api-auth"
 import { listProjectsUsingBucket } from "@/lib/projects-store"
 import { r2CreateSignedDownloadUrl, r2CreateSignedHeadUrl } from "@/lib/r2-s3"
@@ -30,13 +28,11 @@ async function redirectToStorageObject(
     return NextResponse.json({ error: "Missing storage object path" }, { status: 400 })
   }
 
-  const accounts = await getAllAccounts()
-  const active = accounts.find((account) => account.status === "active")
-  if (!active?.cloudflareAccountId || !active.r2AccessKeyId || !active.r2SecretAccessKey) {
+  const delivery = await getStorageDeliveryContext(bucket)
+  if (!delivery?.cloudflareAccountId || !delivery.r2AccessKeyId || !delivery.r2SecretAccessKey) {
     return NextResponse.json({ error: "Active Cloudflare account is missing R2 credentials" }, { status: 400 })
   }
-  const settings = await getBucketDeliverySettings(active.id, bucket)
-  const configuredOrigins = (await getEffectiveBucketMediaOrigins(active.id, bucket, settings)).effectiveMediaAllowedOrigins.join(",")
+  const { configuredOrigins } = delivery
   const origin = request.headers.get("origin")
   if (!isStorageDeliveryOriginAllowed(origin, configuredOrigins)) {
     const response = NextResponse.json(
@@ -48,8 +44,8 @@ async function redirectToStorageObject(
     })
     return response
   }
-  if (!settings.publicAccessEnabled) {
-    const assignedProjects = await listProjectsUsingBucket(active.id, bucket)
+  if (!delivery.publicAccessEnabled) {
+    const assignedProjects = await listProjectsUsingBucket(delivery.accountId, bucket)
     if (assignedProjects.length === 0) {
       const response = NextResponse.json(
         { error: "Private bucket delivery requires an assigned project" },
@@ -94,9 +90,9 @@ async function redirectToStorageObject(
   const download = url.searchParams.get("download") === "1"
   const cacheDerivative = !download && isSystemDerivativeKey(objectKey)
   const config = {
-    accountId: active.cloudflareAccountId,
-    accessKeyId: active.r2AccessKeyId,
-    secretAccessKey: active.r2SecretAccessKey,
+    accountId: delivery.cloudflareAccountId,
+    accessKeyId: delivery.r2AccessKeyId,
+    secretAccessKey: delivery.r2SecretAccessKey,
   }
   const signedUrl =
     method === "HEAD"
@@ -136,12 +132,7 @@ export async function OPTIONS(
   context: { params: Promise<{ bucket: string; key: string[] }> }
 ) {
   const { bucket } = await context.params
-  const accounts = await getAllAccounts()
-  const active = accounts.find((account) => account.status === "active")
-  const settings = active ? await getBucketDeliverySettings(active.id, bucket) : null
-  const configuredOrigins = settings
-    ? (await getEffectiveBucketMediaOrigins(active!.id, bucket, settings)).effectiveMediaAllowedOrigins.join(",")
-    : undefined
+  const configuredOrigins = (await getStorageDeliveryContext(bucket))?.configuredOrigins
   if (!isStorageDeliveryOriginAllowed(request.headers.get("origin"), configuredOrigins)) {
     return NextResponse.json({ error: "Request origin is not allowed for this bucket" }, { status: 403 })
   }
