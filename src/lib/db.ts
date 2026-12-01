@@ -287,7 +287,8 @@ export function getDbPool(): Pool {
       ssl: buildSslConfig(),
       keepAlive: true,
       connectionTimeoutMillis: 10_000,
-      idleTimeoutMillis: 5_000,
+      // Reuse the bounded web connection between bursts of media requests.
+      idleTimeoutMillis: 30_000,
       max: getPoolMax(),
     })
     attachPoolErrorHandler(global.__drivePgPool)
