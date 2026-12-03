@@ -24,19 +24,18 @@ const POSTER_READ_TIMEOUT_MS = 900
 const POSTER_READ_BACKOFF_MS = 15_000
 const MAX_INLINE_POSTER_BYTES = 512 * 1024
 const MAX_CONCURRENT_POSTER_READS = 8
-let activePosterReads = 0
+const MAX_CACHED_POSTERS = 24
+const pendingPosterReads = new Map<string, Promise<ArrayBuffer | undefined>>()
+const cachedPosters = new Map<string, ArrayBuffer>()
 let resumePosterReadsAt = 0
 
-async function readInlinePoster(request: Request, signedUrl: string, headers: Headers) {
-  if (activePosterReads >= MAX_CONCURRENT_POSTER_READS ||
-      Date.now() < resumePosterReadsAt || request.signal.aborted) return
-  activePosterReads++
+async function fetchInlinePoster(signedUrl: string) {
   try {
     const upstream = await fetch(signedUrl, {
       cache: "no-store",
       redirect: "manual",
       headers: { "Accept-Encoding": "identity" },
-      signal: AbortSignal.any([request.signal, AbortSignal.timeout(POSTER_READ_TIMEOUT_MS)]),
+      signal: AbortSignal.timeout(POSTER_READ_TIMEOUT_MS),
     })
     const size = Number(upstream.headers.get("content-length"))
     if (upstream.status !== 200 || upstream.headers.get("content-type") !== "image/jpeg" ||
@@ -49,16 +48,40 @@ async function readInlinePoster(request: Request, signedUrl: string, headers: He
     // transfer can still fall back to the original signed redirect.
     const body = await upstream.arrayBuffer()
     if (body.byteLength !== size) return
-    headers.set("Content-Type", "image/jpeg")
-    headers.set("Content-Length", String(size))
-    headers.set("X-Content-Type-Options", "nosniff")
-    return new Response(body, { headers })
+    cachedPosters.set(signedUrl, body)
+    if (cachedPosters.size > MAX_CACHED_POSTERS) {
+      const oldest = cachedPosters.keys().next()
+      if (!oldest.done) cachedPosters.delete(oldest.value)
+    }
+    return body
   } catch {
-    if (!request.signal.aborted) resumePosterReadsAt = Date.now() + POSTER_READ_BACKOFF_MS
-    return undefined
-  } finally {
-    activePosterReads--
+    resumePosterReadsAt = Date.now() + POSTER_READ_BACKOFF_MS
   }
+}
+
+async function readInlinePoster(request: Request, signedUrl: string, headers: Headers) {
+  if (request.signal.aborted) return
+  // The signed URL identifies the object and rotates with the existing
+  // signing window. Share bytes only after the route has checked policy.
+  let body = cachedPosters.get(signedUrl)
+  if (body) {
+    cachedPosters.delete(signedUrl)
+    cachedPosters.set(signedUrl, body)
+  } else {
+    let pending = pendingPosterReads.get(signedUrl)
+    if (!pending) {
+      if (pendingPosterReads.size >= MAX_CONCURRENT_POSTER_READS ||
+        Date.now() < resumePosterReadsAt) return
+      pending = fetchInlinePoster(signedUrl).finally(() => pendingPosterReads.delete(signedUrl))
+      pendingPosterReads.set(signedUrl, pending)
+    }
+    body = await pending
+  }
+  if (!body || request.signal.aborted) return
+  headers.set("Content-Type", "image/jpeg")
+  headers.set("Content-Length", String(body.byteLength))
+  headers.set("X-Content-Type-Options", "nosniff")
+  return new Response(body, { headers })
 }
 
 async function deliverStorageObject(

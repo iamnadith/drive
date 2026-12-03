@@ -126,6 +126,7 @@ test("only ordinary public derivative requests share a signing window", async ()
   ).outputText
   const signed = []
   let publicAccessEnabled = true
+  let signingWindow = "first"
   let policyReads = 0
   let upstreamReads = 0
   let upstream = () => new Response(Uint8Array.of(0xff, 0xd8, 0xff), {
@@ -154,9 +155,9 @@ test("only ordinary public derivative requests share a signing window", async ()
       listProjectsUsingBucket: async () => [{ projectId: "project" }],
     },
     "@/lib/r2-s3": {
-      r2CreateSignedDownloadUrl: async (_config, _bucket, _key, options) => {
+      r2CreateSignedDownloadUrl: async (_config, _bucket, key, options) => {
         signed.push(options)
-        return "https://storage.example.test/signed"
+        return `https://storage.example.test/signed/${signingWindow}/${key}`
       },
     },
     "@/lib/storage-delivery.cjs": require("../src/lib/storage-delivery.cjs"),
@@ -164,7 +165,7 @@ test("only ordinary public derivative requests share a signing window", async ()
   const route = { exports: {} }
   new Function("require", "module", "exports", "fetch", source)(
     (name) => dependencies[name], route, route.exports, async (url, options) => {
-      assert.equal(url, "https://storage.example.test/signed")
+      assert.ok(url.startsWith("https://storage.example.test/signed/"))
       assert.equal(options.redirect, "manual")
       upstreamReads++
       return upstream()
@@ -200,13 +201,16 @@ test("only ordinary public derivative requests share a signing window", async ()
   assert.equal(policyReads, 6)
   assert.equal(upstreamReads, 0)
 
-  const requestPoster = (headers = {}, query = "") => route.exports.GET(
-    new Request(`https://drive.test/storage/media/cover-poster.jpg${query}`, {
+  const requestPoster = (headers = {}, query = "", file = "cover-poster.jpg") => route.exports.GET(
+    new Request(`https://drive.test/storage/media/${file}${query}`, {
       headers: { "Sec-Fetch-Dest": "image", ...headers },
     }),
-    { params: Promise.resolve({ bucket: "media", key: ["cover-poster.jpg"] }) }
+    { params: Promise.resolve({ bucket: "media", key: [file] }) }
   )
-  const inline = await requestPoster({ Origin: "https://panel.example.com" })
+  const [inline, concurrent] = await Promise.all([
+    requestPoster({ Origin: "https://panel.example.com" }),
+    requestPoster(),
+  ])
   assert.equal(inline.status, 200)
   assert.equal(inline.headers.get("Location"), null)
   assert.equal(inline.headers.get("Content-Type"), "image/jpeg")
@@ -216,6 +220,12 @@ test("only ordinary public derivative requests share a signing window", async ()
   assert.equal(inline.headers.get("Access-Control-Allow-Origin"), "*")
   assert.match(inline.headers.get("Server-Timing"), /drive-poster;dur=\d+\.\d/)
   assert.deepEqual(new Uint8Array(await inline.arrayBuffer()), Uint8Array.of(0xff, 0xd8, 0xff))
+  assert.deepEqual(new Uint8Array(await concurrent.arrayBuffer()), Uint8Array.of(0xff, 0xd8, 0xff))
+  assert.equal(concurrent.headers.get("Access-Control-Allow-Origin"), null)
+  const warm = await requestPoster()
+  assert.equal(warm.status, 200)
+  await warm.body.cancel()
+  assert.equal(upstreamReads, 1)
 
   assert.equal((await requestPoster({ Range: "bytes=0-0" })).status, 302)
   assert.equal((await requestPoster({}, "?posterRetry=1")).status, 302)
@@ -224,16 +234,22 @@ test("only ordinary public derivative requests share a signing window", async ()
   assert.equal(upstreamReads, 1)
 
   publicAccessEnabled = true
+  signingWindow = "second"
+  const renewed = await requestPoster()
+  assert.equal(renewed.status, 200)
+  await renewed.body.cancel()
+  assert.equal(upstreamReads, 2)
+
   upstream = () => new Response("<html>", {
     headers: { "Content-Type": "text/html", "Content-Length": "6" },
   })
-  const fallback = await requestPoster()
+  const fallback = await requestPoster({}, "", "fallback-poster.jpg")
   assert.equal(fallback.status, 302)
-  assert.equal(fallback.headers.get("Location"), "https://storage.example.test/signed")
-  assert.equal(upstreamReads, 2)
+  assert.equal(fallback.headers.get("Location"), "https://storage.example.test/signed/second/fallback-poster.jpg")
+  assert.equal(upstreamReads, 3)
 
   upstream = () => { throw new Error("upstream unavailable") }
-  assert.equal((await requestPoster()).status, 302)
-  assert.equal((await requestPoster()).status, 302)
-  assert.equal(upstreamReads, 3)
+  assert.equal((await requestPoster({}, "", "fallback-poster.jpg")).status, 302)
+  assert.equal((await requestPoster({}, "", "fallback-poster.jpg")).status, 302)
+  assert.equal(upstreamReads, 4)
 })
