@@ -21,7 +21,7 @@ type CachedContext = { revision: string; context: DeliveryContext }
 const deliveryContexts = new Map<string, CachedContext>()
 const MAX_CACHED_BUCKETS = 256
 const pendingDeliveryReads = new Map<string, Promise<DeliveryContext | null>>()
-const DELIVERY_READ_BATCH_MS = 3
+const DELIVERY_READ_BATCH_MS = 16
 
 // One statement reads the active account and all inputs to the effective
 // policy from the same snapshot. Only send the settings to Node on a miss.
@@ -67,7 +67,7 @@ export function getStorageDeliveryContext(bucketName: string): Promise<DeliveryC
   if (pending) return pending
   if (pendingDeliveryReads.size >= MAX_CACHED_BUCKETS) return loadStorageDeliveryContext(bucketName)
 
-  // Let a burst of same-bucket thumbnails share one database snapshot.
+  // Let thumbnail requests that arrive within one frame share a snapshot.
   // Remove the batch before starting SQL so a later request cannot join a
   // read that may have captured permissions before that request arrived.
   const batch = new Promise<void>((resolve) => setTimeout(resolve, DELIVERY_READ_BATCH_MS))

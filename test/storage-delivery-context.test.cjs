@@ -93,6 +93,9 @@ test("same-bucket bursts share one policy read and later requests start a new sn
   })
 
   const burst = Array.from({ length: 24 }, () => getContext("media"))
+  // The browser can discover some cards a few milliseconds after the first row.
+  const staggered = new Promise((resolve) => setTimeout(resolve, 8))
+    .then(() => getContext("media"))
   await firstReadStarted
   try {
     assert.equal(readCount, 1)
@@ -102,7 +105,7 @@ test("same-bucket bursts share one policy read and later requests start a new sn
   } finally {
     releaseFirstRead()
   }
-  const results = await Promise.all(burst)
+  const results = await Promise.all([...burst, staggered])
   assert.equal(readCount, 2)
   assert.ok(results.every((context) => context.publicAccessEnabled))
 })
