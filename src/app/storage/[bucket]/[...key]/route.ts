@@ -20,8 +20,48 @@ const SIGNED_URL_TTL_SECONDS = 900
 // Keep the existing 840-second private redirect cache and its 30-second
 // stale window inside the URL lifetime even at the end of a signing window.
 const DERIVATIVE_SIGNING_WINDOW_MS = 20_000
+const POSTER_READ_TIMEOUT_MS = 900
+const POSTER_READ_BACKOFF_MS = 15_000
+const MAX_INLINE_POSTER_BYTES = 512 * 1024
+const MAX_CONCURRENT_POSTER_READS = 8
+let activePosterReads = 0
+let resumePosterReadsAt = 0
 
-async function redirectToStorageObject(
+async function readInlinePoster(request: Request, signedUrl: string, headers: Headers) {
+  if (activePosterReads >= MAX_CONCURRENT_POSTER_READS ||
+      Date.now() < resumePosterReadsAt || request.signal.aborted) return
+  activePosterReads++
+  try {
+    const upstream = await fetch(signedUrl, {
+      cache: "no-store",
+      redirect: "manual",
+      headers: { "Accept-Encoding": "identity" },
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(POSTER_READ_TIMEOUT_MS)]),
+    })
+    const size = Number(upstream.headers.get("content-length"))
+    if (upstream.status !== 200 || upstream.headers.get("content-type") !== "image/jpeg" ||
+        upstream.headers.has("content-encoding") || !Number.isInteger(size) ||
+        size < 1 || size > MAX_INLINE_POSTER_BYTES) {
+      await upstream.body?.cancel()
+      return
+    }
+    // Read the small object before committing a 200, so a slow or interrupted
+    // transfer can still fall back to the original signed redirect.
+    const body = await upstream.arrayBuffer()
+    if (body.byteLength !== size) return
+    headers.set("Content-Type", "image/jpeg")
+    headers.set("Content-Length", String(size))
+    headers.set("X-Content-Type-Options", "nosniff")
+    return new Response(body, { headers })
+  } catch {
+    if (!request.signal.aborted) resumePosterReadsAt = Date.now() + POSTER_READ_BACKOFF_MS
+    return undefined
+  } finally {
+    activePosterReads--
+  }
+}
+
+async function deliverStorageObject(
   request: Request,
   context: { params: Promise<{ bucket: string; key: string[] }> },
   method: "GET" | "HEAD"
@@ -119,33 +159,46 @@ async function redirectToStorageObject(
           signingDate,
         })
 
-  const response = createStorageDeliveryRedirect(
+  const redirect = createStorageDeliveryRedirect(
     signedUrl,
     request.headers.get("origin"),
     configuredOrigins,
     cacheDerivative ? STORAGE_DERIVATIVE_REDIRECT_CACHE_CONTROL : undefined
   )
   if (cacheDerivative && delivery.publicAccessEnabled) {
-    response.headers.set(
+    redirect.headers.set(
       "Server-Timing",
       `drive-policy;dur=${policyMs.toFixed(1)}, drive-sign;dur=${(performance.now() - signingStartedAt).toFixed(1)}`,
     )
   }
-  return response
+  if (signingDate && /-poster\.jpe?g$/i.test(objectKey)) {
+    redirect.headers.append("Vary", "Sec-Fetch-Dest")
+    if (method === "GET" && request.headers.get("Sec-Fetch-Dest") === "image" &&
+        !request.headers.has("Range")) {
+      const headers = new Headers(redirect.headers)
+      headers.delete("Location")
+      const posterStartedAt = performance.now()
+      const poster = await readInlinePoster(request, signedUrl, headers)
+      const response = poster ?? redirect
+      response.headers.append("Server-Timing", `drive-poster;dur=${(performance.now() - posterStartedAt).toFixed(1)}`)
+      return response
+    }
+  }
+  return redirect
 }
 
 export async function GET(
   request: Request,
   context: { params: Promise<{ bucket: string; key: string[] }> }
 ) {
-  return redirectToStorageObject(request, context, "GET")
+  return deliverStorageObject(request, context, "GET")
 }
 
 export async function HEAD(
   request: Request,
   context: { params: Promise<{ bucket: string; key: string[] }> }
 ) {
-  return redirectToStorageObject(request, context, "HEAD")
+  return deliverStorageObject(request, context, "HEAD")
 }
 
 export async function OPTIONS(

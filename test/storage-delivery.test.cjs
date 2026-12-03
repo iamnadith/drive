@@ -127,6 +127,10 @@ test("only ordinary public derivative requests share a signing window", async ()
   const signed = []
   let publicAccessEnabled = true
   let policyReads = 0
+  let upstreamReads = 0
+  let upstream = () => new Response(Uint8Array.of(0xff, 0xd8, 0xff), {
+    headers: { "Content-Type": "image/jpeg", "Content-Length": "3" },
+  })
   const dependencies = {
     "next/server": { NextResponse: Response },
     "@/lib/storage-delivery-context": {
@@ -158,8 +162,13 @@ test("only ordinary public derivative requests share a signing window", async ()
     "@/lib/storage-delivery.cjs": require("../src/lib/storage-delivery.cjs"),
   }
   const route = { exports: {} }
-  new Function("require", "module", "exports", source)(
-    (name) => dependencies[name], route, route.exports
+  new Function("require", "module", "exports", "fetch", source)(
+    (name) => dependencies[name], route, route.exports, async (url, options) => {
+      assert.equal(url, "https://storage.example.test/signed")
+      assert.equal(options.redirect, "manual")
+      upstreamReads++
+      return upstream()
+    }
   )
   for (const [file, query, isPublic, reuseDate, reportsTiming] of [
     ["cover-poster.jpg", "", true, true, true],
@@ -189,4 +198,42 @@ test("only ordinary public derivative requests share a signing window", async ()
     }
   }
   assert.equal(policyReads, 6)
+  assert.equal(upstreamReads, 0)
+
+  const requestPoster = (headers = {}, query = "") => route.exports.GET(
+    new Request(`https://drive.test/storage/media/cover-poster.jpg${query}`, {
+      headers: { "Sec-Fetch-Dest": "image", ...headers },
+    }),
+    { params: Promise.resolve({ bucket: "media", key: ["cover-poster.jpg"] }) }
+  )
+  const inline = await requestPoster({ Origin: "https://panel.example.com" })
+  assert.equal(inline.status, 200)
+  assert.equal(inline.headers.get("Location"), null)
+  assert.equal(inline.headers.get("Content-Type"), "image/jpeg")
+  assert.equal(inline.headers.get("CDN-Cache-Control"), "no-store")
+  assert.equal(inline.headers.get("Cache-Control"), STORAGE_DERIVATIVE_REDIRECT_CACHE_CONTROL)
+  assert.equal(inline.headers.get("Vary"), "Origin, Sec-Fetch-Dest")
+  assert.equal(inline.headers.get("Access-Control-Allow-Origin"), "*")
+  assert.match(inline.headers.get("Server-Timing"), /drive-poster;dur=\d+\.\d/)
+  assert.deepEqual(new Uint8Array(await inline.arrayBuffer()), Uint8Array.of(0xff, 0xd8, 0xff))
+
+  assert.equal((await requestPoster({ Range: "bytes=0-0" })).status, 302)
+  assert.equal((await requestPoster({}, "?posterRetry=1")).status, 302)
+  publicAccessEnabled = false
+  assert.equal((await requestPoster()).status, 302)
+  assert.equal(upstreamReads, 1)
+
+  publicAccessEnabled = true
+  upstream = () => new Response("<html>", {
+    headers: { "Content-Type": "text/html", "Content-Length": "6" },
+  })
+  const fallback = await requestPoster()
+  assert.equal(fallback.status, 302)
+  assert.equal(fallback.headers.get("Location"), "https://storage.example.test/signed")
+  assert.equal(upstreamReads, 2)
+
+  upstream = () => { throw new Error("upstream unavailable") }
+  assert.equal((await requestPoster()).status, 302)
+  assert.equal((await requestPoster()).status, 302)
+  assert.equal(upstreamReads, 3)
 })
