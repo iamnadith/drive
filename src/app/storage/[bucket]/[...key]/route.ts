@@ -33,7 +33,9 @@ async function redirectToStorageObject(
     return NextResponse.json({ error: "Missing storage object path" }, { status: 400 })
   }
 
+  const policyStartedAt = performance.now()
   const delivery = await getStorageDeliveryContext(bucket)
+  const policyMs = performance.now() - policyStartedAt
   if (!delivery?.cloudflareAccountId || !delivery.r2AccessKeyId || !delivery.r2SecretAccessKey) {
     return NextResponse.json({ error: "Active Cloudflare account is missing R2 credentials" }, { status: 400 })
   }
@@ -104,6 +106,7 @@ async function redirectToStorageObject(
     accessKeyId: delivery.r2AccessKeyId,
     secretAccessKey: delivery.r2SecretAccessKey,
   }
+  const signingStartedAt = performance.now()
   const signedUrl =
     method === "HEAD"
       ? await r2CreateSignedHeadUrl(config, bucket, objectKey, { expiresInSeconds: SIGNED_URL_TTL_SECONDS })
@@ -116,12 +119,19 @@ async function redirectToStorageObject(
           signingDate,
         })
 
-  return createStorageDeliveryRedirect(
+  const response = createStorageDeliveryRedirect(
     signedUrl,
     request.headers.get("origin"),
     configuredOrigins,
     cacheDerivative ? STORAGE_DERIVATIVE_REDIRECT_CACHE_CONTROL : undefined
   )
+  if (cacheDerivative && delivery.publicAccessEnabled) {
+    response.headers.set(
+      "Server-Timing",
+      `drive-policy;dur=${policyMs.toFixed(1)}, drive-sign;dur=${(performance.now() - signingStartedAt).toFixed(1)}`,
+    )
+  }
+  return response
 }
 
 export async function GET(

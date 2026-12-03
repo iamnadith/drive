@@ -161,13 +161,13 @@ test("only ordinary public derivative requests share a signing window", async ()
   new Function("require", "module", "exports", source)(
     (name) => dependencies[name], route, route.exports
   )
-  for (const [file, query, isPublic, reuseDate] of [
-    ["cover-poster.jpg", "", true, true],
-    ["clip-preview.mp4", "", true, true],
-    ["cover-poster.jpg", "?previewRetry=1", true, false],
-    ["cover-poster.jpg", "?download=1", true, false],
-    ["cover-poster.jpg", "", false, false],
-    ["clip.mp4", "", true, false],
+  for (const [file, query, isPublic, reuseDate, reportsTiming] of [
+    ["cover-poster.jpg", "", true, true, true],
+    ["clip-preview.mp4", "", true, true, true],
+    ["cover-poster.jpg", "?previewRetry=1", true, false, true],
+    ["cover-poster.jpg", "?download=1", true, false, false],
+    ["cover-poster.jpg", "", false, false, false],
+    ["clip.mp4", "", true, false, false],
   ]) {
     publicAccessEnabled = isPublic
     const response = await route.exports.GET(
@@ -176,6 +176,12 @@ test("only ordinary public derivative requests share a signing window", async ()
     )
     assert.equal(response.status, 302)
     assert.equal(Boolean(signed.at(-1).signingDate), reuseDate)
+    const serverTiming = response.headers.get("Server-Timing")
+    if (reportsTiming) {
+      assert.match(serverTiming, /^drive-policy;dur=\d+\.\d, drive-sign;dur=\d+\.\d$/)
+    } else {
+      assert.equal(serverTiming, null)
+    }
     if (reuseDate) {
       const remainingMs = signed.at(-1).expiresInSeconds * 1000 -
         (Date.now() - signed.at(-1).signingDate.getTime())
