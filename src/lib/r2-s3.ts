@@ -743,6 +743,7 @@ export async function r2CreateSignedDownloadUrl(
     filename?: string
     contentType?: string
     cacheControl?: string
+    signingDate?: Date
   }
 ) {
   const client = createR2Client(config)
@@ -767,7 +768,10 @@ export async function r2CreateSignedDownloadUrl(
       : {}),
   })
 
-  return getSignedUrl(client, command, { expiresIn: expiresInSeconds })
+  return getSignedUrl(client, command, {
+    expiresIn: expiresInSeconds,
+    ...(input?.signingDate ? { signingDate: input.signingDate } : {}),
+  })
 }
 
 export async function r2CreateSignedHeadUrl(

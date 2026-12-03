@@ -71,3 +71,38 @@ test("a read failure cannot authorize a request from a previously cached policy"
   online = false
   await assert.rejects(() => getContext("media"), failure)
 })
+
+test("same-bucket bursts share one policy read and later requests start a new snapshot", async () => {
+  let readCount = 0
+  let releaseFirstRead
+  let announceFirstRead
+  const firstReadStarted = new Promise((resolve) => { announceFirstRead = resolve })
+  const firstReadCanFinish = new Promise((resolve) => { releaseFirstRead = resolve })
+  const getContext = loadContext(async (_sql, [bucket]) => {
+    assert.equal(bucket, "media")
+    const revision = ++readCount
+    if (revision === 1) {
+      announceFirstRead()
+      await firstReadCanFinish
+    }
+    return { rows: [{ revision: String(revision), settings: {
+      publicAccessEnabled: revision === 1,
+      manualOrigins: revision === 1 ? ["*"] : [],
+      inheritedPolicies: [],
+    } }] }
+  })
+
+  const burst = Array.from({ length: 24 }, () => getContext("media"))
+  await firstReadStarted
+  try {
+    assert.equal(readCount, 1)
+    const afterPolicyChange = await getContext("media")
+    assert.equal(afterPolicyChange.publicAccessEnabled, false)
+    assert.equal(afterPolicyChange.configuredOrigins, "")
+  } finally {
+    releaseFirstRead()
+  }
+  const results = await Promise.all(burst)
+  assert.equal(readCount, 2)
+  assert.ok(results.every((context) => context.publicAccessEnabled))
+})

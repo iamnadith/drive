@@ -1,6 +1,9 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 const assert = require("node:assert/strict")
 const test = require("node:test")
+const { readFileSync } = require("node:fs")
+const { join } = require("node:path")
+const ts = require("typescript")
 
 const {
   STORAGE_REDIRECT_CACHE_CONTROL,
@@ -114,4 +117,70 @@ test("canonical derivatives can use a private redirect cache within signed URL l
     "private, max-age=840, stale-while-revalidate=30"
   )
   assert.equal(redirect.headers.get("CDN-Cache-Control"), "no-store")
+})
+
+test("only ordinary public derivative requests share a signing window", async () => {
+  const source = ts.transpileModule(
+    readFileSync(join(__dirname, "../src/app/storage/[bucket]/[...key]/route.ts"), "utf8"),
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+  ).outputText
+  const signed = []
+  let publicAccessEnabled = true
+  let policyReads = 0
+  const dependencies = {
+    "next/server": { NextResponse: Response },
+    "@/lib/storage-delivery-context": {
+      getStorageDeliveryContext: async () => {
+        policyReads++
+        return {
+          accountId: "account",
+          cloudflareAccountId: "r2",
+          r2AccessKeyId: "key",
+          r2SecretAccessKey: "secret",
+          publicAccessEnabled,
+          configuredOrigins: "*",
+        }
+      },
+    },
+    "@/lib/project-api-auth": {
+      authorizeProjectRequest: async () => ({ auth: {} }),
+      projectIdFromUrl: () => "",
+    },
+    "@/lib/projects-store": {
+      listProjectsUsingBucket: async () => [{ projectId: "project" }],
+    },
+    "@/lib/r2-s3": {
+      r2CreateSignedDownloadUrl: async (_config, _bucket, _key, options) => {
+        signed.push(options)
+        return "https://storage.example.test/signed"
+      },
+    },
+    "@/lib/storage-delivery.cjs": require("../src/lib/storage-delivery.cjs"),
+  }
+  const route = { exports: {} }
+  new Function("require", "module", "exports", source)(
+    (name) => dependencies[name], route, route.exports
+  )
+  for (const [file, query, isPublic, reuseDate] of [
+    ["cover-poster.jpg", "", true, true],
+    ["clip-preview.mp4", "", true, true],
+    ["cover-poster.jpg", "?previewRetry=1", true, false],
+    ["cover-poster.jpg", "?download=1", true, false],
+    ["cover-poster.jpg", "", false, false],
+    ["clip.mp4", "", true, false],
+  ]) {
+    publicAccessEnabled = isPublic
+    const response = await route.exports.GET(
+      new Request(`https://drive.test/storage/media/${file}${query}`),
+      { params: Promise.resolve({ bucket: "media", key: [file] }) }
+    )
+    assert.equal(response.status, 302)
+    assert.equal(Boolean(signed.at(-1).signingDate), reuseDate)
+    if (reuseDate) {
+      const remainingMs = signed.at(-1).expiresInSeconds * 1000 -
+        (Date.now() - signed.at(-1).signingDate.getTime())
+      assert.ok(remainingMs > 870_000)
+    }
+  }
+  assert.equal(policyReads, 6)
 })

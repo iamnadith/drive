@@ -90,9 +90,15 @@ test("R2 signs the declared media type into the download URL", async () => {
     },
     "media",
     "older-video.mp4",
-    { contentType: "video/mp4" }
+    {
+      contentType: "video/mp4",
+      signingDate: new Date("2026-12-03T06:30:00Z"),
+      expiresInSeconds: 900,
+    }
   )
   const url = new URL(signedUrl)
   assert.equal(url.searchParams.get("response-content-type"), "video/mp4")
+  assert.equal(url.searchParams.get("X-Amz-Date"), "20261203T063000Z")
+  assert.equal(url.searchParams.get("X-Amz-Expires"), "900")
   assert.ok(url.searchParams.get("X-Amz-Signature"))
 })

@@ -16,6 +16,11 @@ import {
 export const dynamic = "force-dynamic"
 export const revalidate = 0
 
+const SIGNED_URL_TTL_SECONDS = 900
+// Keep the existing 840-second private redirect cache and its 30-second
+// stale window inside the URL lifetime even at the end of a signing window.
+const DERIVATIVE_SIGNING_WINDOW_MS = 20_000
+
 async function redirectToStorageObject(
   request: Request,
   context: { params: Promise<{ bucket: string; key: string[] }> },
@@ -89,6 +94,11 @@ async function redirectToStorageObject(
   const url = new URL(request.url)
   const download = url.searchParams.get("download") === "1"
   const cacheDerivative = !download && isSystemDerivativeKey(objectKey)
+  // Stable public derivatives requested together get the same R2 URL.
+  // Explicit retry, download, and private requests retain fresh signatures.
+  const signingDate = cacheDerivative && delivery.publicAccessEnabled && !url.search
+    ? new Date(Math.floor(Date.now() / DERIVATIVE_SIGNING_WINDOW_MS) * DERIVATIVE_SIGNING_WINDOW_MS)
+    : undefined
   const config = {
     accountId: delivery.cloudflareAccountId,
     accessKeyId: delivery.r2AccessKeyId,
@@ -96,13 +106,14 @@ async function redirectToStorageObject(
   }
   const signedUrl =
     method === "HEAD"
-      ? await r2CreateSignedHeadUrl(config, bucket, objectKey, { expiresInSeconds: 900 })
+      ? await r2CreateSignedHeadUrl(config, bucket, objectKey, { expiresInSeconds: SIGNED_URL_TTL_SECONDS })
       : await r2CreateSignedDownloadUrl(config, bucket, objectKey, {
-          expiresInSeconds: 900,
+          expiresInSeconds: SIGNED_URL_TTL_SECONDS,
           ...(download ? { filename: objectKey.split("/").pop() ?? objectKey } : {}),
           ...(cacheDerivative ? {
             cacheControl: STORAGE_DERIVATIVE_OBJECT_CACHE_CONTROL,
           } : {}),
+          signingDate,
         })
 
   return createStorageDeliveryRedirect(
@@ -132,12 +143,12 @@ export async function OPTIONS(
   context: { params: Promise<{ bucket: string; key: string[] }> }
 ) {
   const { bucket } = await context.params
-  const configuredOrigins = (await getStorageDeliveryContext(bucket))?.configuredOrigins
-  if (!isStorageDeliveryOriginAllowed(request.headers.get("origin"), configuredOrigins)) {
+  const origin = request.headers.get("origin")
+  const configuredOrigins = origin
+    ? (await getStorageDeliveryContext(bucket))?.configuredOrigins
+    : undefined
+  if (!isStorageDeliveryOriginAllowed(origin, configuredOrigins)) {
     return NextResponse.json({ error: "Request origin is not allowed for this bucket" }, { status: 403 })
   }
-  return createStorageDeliveryOptionsResponse(
-    request.headers.get("origin"),
-    configuredOrigins
-  )
+  return createStorageDeliveryOptionsResponse(origin, configuredOrigins)
 }

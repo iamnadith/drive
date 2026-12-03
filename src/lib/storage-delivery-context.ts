@@ -20,6 +20,8 @@ type CachedContext = { revision: string; context: DeliveryContext }
 
 const deliveryContexts = new Map<string, CachedContext>()
 const MAX_CACHED_BUCKETS = 256
+const pendingDeliveryReads = new Map<string, Promise<DeliveryContext | null>>()
+const DELIVERY_READ_BATCH_MS = 3
 
 // One statement reads the active account and all inputs to the effective
 // policy from the same snapshot. Only send the settings to Node on a miss.
@@ -60,8 +62,25 @@ const readDeliveryContext = `
   from versioned
 `
 
-export async function getStorageDeliveryContext(bucketName: string): Promise<DeliveryContext | null> {
-  // Revalidate against Postgres on every request. A permission update can
+export function getStorageDeliveryContext(bucketName: string): Promise<DeliveryContext | null> {
+  const pending = pendingDeliveryReads.get(bucketName)
+  if (pending) return pending
+  if (pendingDeliveryReads.size >= MAX_CACHED_BUCKETS) return loadStorageDeliveryContext(bucketName)
+
+  // Let a burst of same-bucket thumbnails share one database snapshot.
+  // Remove the batch before starting SQL so a later request cannot join a
+  // read that may have captured permissions before that request arrived.
+  const batch = new Promise<void>((resolve) => setTimeout(resolve, DELIVERY_READ_BATCH_MS))
+    .then(() => {
+      pendingDeliveryReads.delete(bucketName)
+      return loadStorageDeliveryContext(bucketName)
+    })
+  pendingDeliveryReads.set(bucketName, batch)
+  return batch
+}
+
+async function loadStorageDeliveryContext(bucketName: string): Promise<DeliveryContext | null> {
+  // Revalidate against Postgres for every batch. A permission update can
   // be made by any Drive instance or worker, and a failed read must not
   // allow delivery based on the old policy.
   const cached = deliveryContexts.get(bucketName)
