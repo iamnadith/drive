@@ -3,6 +3,7 @@ import { Pool } from "pg"
 import type { PoolClient, QueryResultRow } from "pg"
 
 const DRIVE_SCHEMA_VERSION = 2026101601
+const DRIVE_WEB_POOL_IDLE_MS = 120_000
 
 const DRIVE_USER_INDEXES = [
   { name: "drive_users_status_role_idx", sql: "create index concurrently if not exists drive_users_status_role_idx on public.drive_users (status, role)" },
@@ -314,8 +315,8 @@ export function getDbPool(): Pool {
       ssl: buildSslConfig(),
       keepAlive: true,
       connectionTimeoutMillis: 10_000,
-      // Reuse the bounded web connection between bursts of media requests.
-      idleTimeoutMillis: 30_000,
+      // Keep the bounded web pool available while a viewer pauses between pages.
+      idleTimeoutMillis: DRIVE_WEB_POOL_IDLE_MS,
       max: getPoolMax(),
     })
     attachPoolErrorHandler(global.__drivePgPool, "web")
