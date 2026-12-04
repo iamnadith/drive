@@ -258,9 +258,32 @@ test("only ordinary public derivative requests share a signing window", async ()
   await nextPoster.body.cancel()
   assert.equal(upstreamReads, 5)
 
+  let releaseBurst
+  const burstGate = new Promise((resolve) => { releaseBurst = resolve })
+  upstream = async () => {
+    await burstGate
+    return new Response(Uint8Array.of(0xff, 0xd8, 0xff), {
+      headers: { "Content-Type": "image/jpeg", "Content-Length": "3" },
+    })
+  }
+  const burst = Array.from({ length: 12 }, (_, index) =>
+    requestPoster({}, "", `burst-${index}-poster.jpg`)
+  )
+  try {
+    const overflow = await requestPoster({}, "", "overflow-poster.jpg")
+    assert.equal(overflow.status, 302)
+    assert.equal(upstreamReads, 17)
+  } finally {
+    releaseBurst()
+  }
+  for (const response of await Promise.all(burst)) {
+    assert.equal(response.status, 200)
+    await response.body.cancel()
+  }
+
   upstream = () => { throw new Error("upstream unavailable") }
   assert.equal((await requestPoster({}, "", "fallback-poster.jpg")).status, 302)
   assert.equal((await requestPoster({}, "", "second-failing-poster.jpg")).status, 302)
   assert.equal((await requestPoster({}, "", "during-backoff-poster.jpg")).status, 302)
-  assert.equal(upstreamReads, 7)
+  assert.equal(upstreamReads, 19)
 })

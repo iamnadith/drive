@@ -24,7 +24,9 @@ const POSTER_READ_TIMEOUT_MS = 900
 const POSTER_READ_BACKOFF_MS = 15_000
 const POSTER_FAILURES_BEFORE_BACKOFF = 2
 const MAX_INLINE_POSTER_BYTES = 512 * 1024
-const MAX_CONCURRENT_POSTER_READS = 8
+// Keep a typical visible burst on the Drive connection. At full capacity
+// the in-flight responses account for at most 6 MiB of poster bodies.
+const MAX_CONCURRENT_POSTER_READS = 12
 const MAX_CACHED_POSTERS = 24
 const pendingPosterReads = new Map<string, Promise<ArrayBuffer | undefined>>()
 const cachedPosters = new Map<string, ArrayBuffer>()
