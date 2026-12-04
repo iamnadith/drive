@@ -28,12 +28,13 @@ const MAX_INLINE_POSTER_BYTES = 512 * 1024
 // the in-flight responses account for at most 6 MiB of poster bodies.
 const MAX_CONCURRENT_POSTER_READS = 12
 const MAX_CACHED_POSTERS = 24
+const POSTER_CACHE_TTL_MS = 60_000
 const MAX_TRACKED_POSTER_ENDPOINTS = 64
 const pendingPosterReads = new Map<string, Promise<ArrayBuffer | undefined>>()
-const cachedPosters = new Map<string, ArrayBuffer>()
+const cachedPosters = new Map<string, { body: ArrayBuffer; expiresAt: number }>()
 const posterReadFailures = new Map<string, { count: number; expiresAt: number }>()
 
-async function fetchInlinePoster(signedUrl: string, endpoint: string) {
+async function fetchInlinePoster(signedUrl: string, endpoint: string, cacheKey: string) {
   try {
     const upstream = await fetch(signedUrl, {
       cache: "no-store",
@@ -56,7 +57,7 @@ async function fetchInlinePoster(signedUrl: string, endpoint: string) {
     const body = await upstream.arrayBuffer()
     posterReadFailures.delete(endpoint)
     if (body.byteLength !== size) return
-    cachedPosters.set(signedUrl, body)
+    cachedPosters.set(cacheKey, { body, expiresAt: Date.now() + POSTER_CACHE_TTL_MS })
     if (cachedPosters.size > MAX_CACHED_POSTERS) {
       const oldest = cachedPosters.keys().next()
       if (!oldest.done) cachedPosters.delete(oldest.value)
@@ -75,24 +76,26 @@ async function fetchInlinePoster(signedUrl: string, endpoint: string) {
   }
 }
 
-async function readInlinePoster(request: Request, signedUrl: string, headers: Headers) {
+async function readInlinePoster(request: Request, signedUrl: string, headers: Headers, cacheKey: string) {
   if (request.signal.aborted) return
-  // The signed URL identifies the object and rotates with the existing
-  // signing window. Share bytes only after the route has checked policy.
-  let body = cachedPosters.get(signedUrl)
-  if (body) {
-    cachedPosters.delete(signedUrl)
-    cachedPosters.set(signedUrl, body)
+  // Share public JPEG bytes only after policy has been checked. The object
+  // can stay warm when the short-lived signing window rotates.
+  const cached = cachedPosters.get(cacheKey)
+  let body: ArrayBuffer | undefined
+  if (cached) cachedPosters.delete(cacheKey)
+  if (cached && cached.expiresAt > Date.now()) {
+    cachedPosters.set(cacheKey, cached)
+    body = cached.body
   } else {
-    let pending = pendingPosterReads.get(signedUrl)
+    let pending = pendingPosterReads.get(cacheKey)
     if (!pending) {
       if (pendingPosterReads.size >= MAX_CONCURRENT_POSTER_READS) return
       const endpoint = new URL(signedUrl).origin
       const failures = posterReadFailures.get(endpoint)
       if (failures && failures.count >= POSTER_FAILURES_BEFORE_BACKOFF &&
         failures.expiresAt > Date.now()) return
-      pending = fetchInlinePoster(signedUrl, endpoint).finally(() => pendingPosterReads.delete(signedUrl))
-      pendingPosterReads.set(signedUrl, pending)
+      pending = fetchInlinePoster(signedUrl, endpoint, cacheKey).finally(() => pendingPosterReads.delete(cacheKey))
+      pendingPosterReads.set(cacheKey, pending)
     }
     body = await pending
   }
@@ -214,13 +217,14 @@ async function deliverStorageObject(
     )
   }
   if (signingDate && /-poster\.jpe?g$/i.test(objectKey)) {
-    redirect.headers.append("Vary", "Sec-Fetch-Dest")
+    redirect.headers.append("Vary", "Sec-Fetch-Dest, Range")
     if (method === "GET" && request.headers.get("Sec-Fetch-Dest") === "image" &&
         !request.headers.has("Range")) {
       const headers = new Headers(redirect.headers)
       headers.delete("Location")
       const posterStartedAt = performance.now()
-      const poster = await readInlinePoster(request, signedUrl, headers)
+      const cacheKey = JSON.stringify([config.accountId, config.accessKeyId, bucket, objectKey])
+      const poster = await readInlinePoster(request, signedUrl, headers, cacheKey)
       const response = poster ?? redirect
       response.headers.append("Server-Timing", `drive-poster;dur=${(performance.now() - posterStartedAt).toFixed(1)}`)
       return response
