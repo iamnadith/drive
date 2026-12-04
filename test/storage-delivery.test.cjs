@@ -157,7 +157,8 @@ test("only ordinary public derivative requests share a signing window", async ()
     "@/lib/r2-s3": {
       r2CreateSignedDownloadUrl: async (_config, _bucket, key, options) => {
         signed.push(options)
-        return `https://storage.example.test/signed/${signingWindow}/${key}`
+        const host = key.startsWith("other-endpoint-") ? "other.example.test" : "storage.example.test"
+        return `https://${host}/signed/${signingWindow}/${key}`
       },
     },
     "@/lib/storage-delivery.cjs": require("../src/lib/storage-delivery.cjs"),
@@ -165,10 +166,10 @@ test("only ordinary public derivative requests share a signing window", async ()
   const route = { exports: {} }
   new Function("require", "module", "exports", "fetch", source)(
     (name) => dependencies[name], route, route.exports, async (url, options) => {
-      assert.ok(url.startsWith("https://storage.example.test/signed/"))
+      assert.match(url, /^https:\/\/(storage|other)\.example\.test\/signed\//)
       assert.equal(options.redirect, "manual")
       upstreamReads++
-      return upstream()
+      return upstream(url)
     }
   )
   for (const [file, query, isPublic, reuseDate, reportsTiming] of [
@@ -281,9 +282,35 @@ test("only ordinary public derivative requests share a signing window", async ()
     await response.body.cancel()
   }
 
-  upstream = () => { throw new Error("upstream unavailable") }
-  assert.equal((await requestPoster({}, "", "fallback-poster.jpg")).status, 302)
-  assert.equal((await requestPoster({}, "", "second-failing-poster.jpg")).status, 302)
-  assert.equal((await requestPoster({}, "", "during-backoff-poster.jpg")).status, 302)
-  assert.equal(upstreamReads, 19)
+  const successfulPoster = () => new Response(Uint8Array.of(0xff, 0xd8, 0xff), {
+    headers: { "Content-Type": "image/jpeg", "Content-Length": "3" },
+  })
+  let releaseRecovery
+  const recoveryGate = new Promise((resolve) => { releaseRecovery = resolve })
+  upstream = async (url) => {
+    if (url.endsWith("/recovering-poster.jpg")) await recoveryGate
+    else if (url.includes("failing-poster.jpg")) throw new Error("upstream unavailable")
+    return successfulPoster()
+  }
+  const recovering = requestPoster({}, "", "recovering-poster.jpg")
+  try {
+    assert.equal((await requestPoster({}, "", "first-failing-poster.jpg")).status, 302)
+    assert.equal((await requestPoster({}, "", "second-failing-poster.jpg")).status, 302)
+    assert.equal((await requestPoster({}, "", "during-backoff-poster.jpg")).status, 302)
+    assert.equal(upstreamReads, 20)
+
+    const otherEndpoint = await requestPoster({}, "", "other-endpoint-poster.jpg")
+    assert.equal(otherEndpoint.status, 200)
+    await otherEndpoint.body.cancel()
+    assert.equal(upstreamReads, 21)
+  } finally {
+    releaseRecovery()
+  }
+  const completed = await recovering
+  assert.equal(completed.status, 200)
+  await completed.body.cancel()
+  const afterRecovery = await requestPoster({}, "", "after-recovery-poster.jpg")
+  assert.equal(afterRecovery.status, 200)
+  await afterRecovery.body.cancel()
+  assert.equal(upstreamReads, 22)
 })

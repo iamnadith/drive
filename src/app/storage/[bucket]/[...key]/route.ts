@@ -28,12 +28,12 @@ const MAX_INLINE_POSTER_BYTES = 512 * 1024
 // the in-flight responses account for at most 6 MiB of poster bodies.
 const MAX_CONCURRENT_POSTER_READS = 12
 const MAX_CACHED_POSTERS = 24
+const MAX_TRACKED_POSTER_ENDPOINTS = 64
 const pendingPosterReads = new Map<string, Promise<ArrayBuffer | undefined>>()
 const cachedPosters = new Map<string, ArrayBuffer>()
-let resumePosterReadsAt = 0
-let consecutivePosterReadFailures = 0
+const posterReadFailures = new Map<string, { count: number; expiresAt: number }>()
 
-async function fetchInlinePoster(signedUrl: string) {
+async function fetchInlinePoster(signedUrl: string, endpoint: string) {
   try {
     const upstream = await fetch(signedUrl, {
       cache: "no-store",
@@ -48,13 +48,13 @@ async function fetchInlinePoster(signedUrl: string) {
         upstream.headers.has("content-encoding") || !Number.isInteger(size) ||
         size < 1 || size > MAX_INLINE_POSTER_BYTES) {
       await upstream.body?.cancel()
-      consecutivePosterReadFailures = 0
+      if (upstream.status < 500 && upstream.status !== 429) posterReadFailures.delete(endpoint)
       return
     }
     // Read the small object before committing a 200, so a slow or interrupted
     // transfer can still fall back to the original signed redirect.
     const body = await upstream.arrayBuffer()
-    consecutivePosterReadFailures = 0
+    posterReadFailures.delete(endpoint)
     if (body.byteLength !== size) return
     cachedPosters.set(signedUrl, body)
     if (cachedPosters.size > MAX_CACHED_POSTERS) {
@@ -63,12 +63,14 @@ async function fetchInlinePoster(signedUrl: string) {
     }
     return body
   } catch {
-    // A single stalled object still redirects, but it should not send the
-    // entire next row through a second connection to storage.
-    consecutivePosterReadFailures++
-    if (consecutivePosterReadFailures >= POSTER_FAILURES_BEFORE_BACKOFF) {
-      resumePosterReadsAt = Date.now() + POSTER_READ_BACKOFF_MS
-      consecutivePosterReadFailures = 0
+    const now = Date.now()
+    const recent = posterReadFailures.get(endpoint)
+    const count = recent && recent.expiresAt > now ? recent.count + 1 : 1
+    posterReadFailures.delete(endpoint)
+    posterReadFailures.set(endpoint, { count, expiresAt: now + POSTER_READ_BACKOFF_MS })
+    if (posterReadFailures.size > MAX_TRACKED_POSTER_ENDPOINTS) {
+      const oldest = posterReadFailures.keys().next()
+      if (!oldest.done) posterReadFailures.delete(oldest.value)
     }
   }
 }
@@ -84,9 +86,12 @@ async function readInlinePoster(request: Request, signedUrl: string, headers: He
   } else {
     let pending = pendingPosterReads.get(signedUrl)
     if (!pending) {
-      if (pendingPosterReads.size >= MAX_CONCURRENT_POSTER_READS ||
-        Date.now() < resumePosterReadsAt) return
-      pending = fetchInlinePoster(signedUrl).finally(() => pendingPosterReads.delete(signedUrl))
+      if (pendingPosterReads.size >= MAX_CONCURRENT_POSTER_READS) return
+      const endpoint = new URL(signedUrl).origin
+      const failures = posterReadFailures.get(endpoint)
+      if (failures && failures.count >= POSTER_FAILURES_BEFORE_BACKOFF &&
+        failures.expiresAt > Date.now()) return
+      pending = fetchInlinePoster(signedUrl, endpoint).finally(() => pendingPosterReads.delete(signedUrl))
       pendingPosterReads.set(signedUrl, pending)
     }
     body = await pending
