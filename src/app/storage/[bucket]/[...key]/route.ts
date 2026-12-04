@@ -22,12 +22,14 @@ const SIGNED_URL_TTL_SECONDS = 900
 const DERIVATIVE_SIGNING_WINDOW_MS = 20_000
 const POSTER_READ_TIMEOUT_MS = 900
 const POSTER_READ_BACKOFF_MS = 15_000
+const POSTER_FAILURES_BEFORE_BACKOFF = 2
 const MAX_INLINE_POSTER_BYTES = 512 * 1024
 const MAX_CONCURRENT_POSTER_READS = 8
 const MAX_CACHED_POSTERS = 24
 const pendingPosterReads = new Map<string, Promise<ArrayBuffer | undefined>>()
 const cachedPosters = new Map<string, ArrayBuffer>()
 let resumePosterReadsAt = 0
+let consecutivePosterReadFailures = 0
 
 async function fetchInlinePoster(signedUrl: string) {
   try {
@@ -37,16 +39,20 @@ async function fetchInlinePoster(signedUrl: string) {
       headers: { "Accept-Encoding": "identity" },
       signal: AbortSignal.timeout(POSTER_READ_TIMEOUT_MS),
     })
+    // A complete response, even one that should use the redirect path,
+    // confirms that the storage service is reachable.
     const size = Number(upstream.headers.get("content-length"))
     if (upstream.status !== 200 || upstream.headers.get("content-type") !== "image/jpeg" ||
         upstream.headers.has("content-encoding") || !Number.isInteger(size) ||
         size < 1 || size > MAX_INLINE_POSTER_BYTES) {
       await upstream.body?.cancel()
+      consecutivePosterReadFailures = 0
       return
     }
     // Read the small object before committing a 200, so a slow or interrupted
     // transfer can still fall back to the original signed redirect.
     const body = await upstream.arrayBuffer()
+    consecutivePosterReadFailures = 0
     if (body.byteLength !== size) return
     cachedPosters.set(signedUrl, body)
     if (cachedPosters.size > MAX_CACHED_POSTERS) {
@@ -55,7 +61,13 @@ async function fetchInlinePoster(signedUrl: string) {
     }
     return body
   } catch {
-    resumePosterReadsAt = Date.now() + POSTER_READ_BACKOFF_MS
+    // A single stalled object still redirects, but it should not send the
+    // entire next row through a second connection to storage.
+    consecutivePosterReadFailures++
+    if (consecutivePosterReadFailures >= POSTER_FAILURES_BEFORE_BACKOFF) {
+      resumePosterReadsAt = Date.now() + POSTER_READ_BACKOFF_MS
+      consecutivePosterReadFailures = 0
+    }
   }
 }
 

@@ -250,6 +250,17 @@ test("only ordinary public derivative requests share a signing window", async ()
 
   upstream = () => { throw new Error("upstream unavailable") }
   assert.equal((await requestPoster({}, "", "fallback-poster.jpg")).status, 302)
+  upstream = () => new Response(Uint8Array.of(0xff, 0xd8, 0xff), {
+    headers: { "Content-Type": "image/jpeg", "Content-Length": "3" },
+  })
+  const nextPoster = await requestPoster({}, "", "next-poster.jpg")
+  assert.equal(nextPoster.status, 200)
+  await nextPoster.body.cancel()
+  assert.equal(upstreamReads, 5)
+
+  upstream = () => { throw new Error("upstream unavailable") }
   assert.equal((await requestPoster({}, "", "fallback-poster.jpg")).status, 302)
-  assert.equal(upstreamReads, 4)
+  assert.equal((await requestPoster({}, "", "second-failing-poster.jpg")).status, 302)
+  assert.equal((await requestPoster({}, "", "during-backoff-poster.jpg")).status, 302)
+  assert.equal(upstreamReads, 7)
 })
