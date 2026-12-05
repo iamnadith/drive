@@ -76,17 +76,26 @@ async function fetchInlinePoster(signedUrl: string, endpoint: string, cacheKey: 
   }
 }
 
-async function readInlinePoster(request: Request, signedUrl: string, headers: Headers, cacheKey: string) {
-  if (request.signal.aborted) return
-  // Share public JPEG bytes only after policy has been checked. The object
-  // can stay warm when the short-lived signing window rotates.
+function findCachedPoster(cacheKey: string) {
   const cached = cachedPosters.get(cacheKey)
-  let body: ArrayBuffer | undefined
   if (cached) cachedPosters.delete(cacheKey)
   if (cached && cached.expiresAt > Date.now()) {
     cachedPosters.set(cacheKey, cached)
-    body = cached.body
-  } else {
+    return cached.body
+  }
+}
+
+function createInlinePosterResponse(body: ArrayBuffer, headers: Headers) {
+  headers.set("Content-Type", "image/jpeg")
+  headers.set("Content-Length", String(body.byteLength))
+  headers.set("X-Content-Type-Options", "nosniff")
+  return new Response(body, { headers })
+}
+
+async function readInlinePoster(request: Request, signedUrl: string, headers: Headers, cacheKey: string) {
+  if (request.signal.aborted) return
+  let body = findCachedPoster(cacheKey)
+  if (!body) {
     let pending = pendingPosterReads.get(cacheKey)
     if (!pending) {
       if (pendingPosterReads.size >= MAX_CONCURRENT_POSTER_READS) return
@@ -100,10 +109,7 @@ async function readInlinePoster(request: Request, signedUrl: string, headers: He
     body = await pending
   }
   if (!body || request.signal.aborted) return
-  headers.set("Content-Type", "image/jpeg")
-  headers.set("Content-Length", String(body.byteLength))
-  headers.set("X-Content-Type-Options", "nosniff")
-  return new Response(body, { headers })
+  return createInlinePosterResponse(body, headers)
 }
 
 async function deliverStorageObject(
@@ -191,6 +197,28 @@ async function deliverStorageObject(
     accessKeyId: delivery.r2AccessKeyId,
     secretAccessKey: delivery.r2SecretAccessKey,
   }
+  const stablePoster = Boolean(signingDate && /-poster\.jpe?g$/i.test(objectKey))
+  const inlinePosterKey = stablePoster && method === "GET" &&
+    request.headers.get("Sec-Fetch-Dest") === "image" && !request.headers.has("Range")
+    ? JSON.stringify([config.accountId, config.accessKeyId, bucket, objectKey])
+    : undefined
+  const reportDeliveryTiming = (signingMs: number) =>
+    `drive-policy;dur=${policyMs.toFixed(1)}, drive-sign;dur=${signingMs.toFixed(1)}`
+
+  if (inlinePosterKey && !request.signal.aborted) {
+    // The current policy was checked above. A cached body can be sent
+    // without creating a signed URL that this request will never use.
+    const posterStartedAt = performance.now()
+    const cached = findCachedPoster(inlinePosterKey)
+    if (cached) {
+      const headers = createStorageDeliveryHeaders(origin, configuredOrigins, STORAGE_DERIVATIVE_REDIRECT_CACHE_CONTROL)
+      headers.append("Vary", "Sec-Fetch-Dest, Range")
+      headers.set("Server-Timing", reportDeliveryTiming(0) +
+        `, drive-poster;dur=${(performance.now() - posterStartedAt).toFixed(1)}`)
+      return createInlinePosterResponse(cached, headers)
+    }
+  }
+
   const signingStartedAt = performance.now()
   const signedUrl =
     method === "HEAD"
@@ -213,18 +241,16 @@ async function deliverStorageObject(
   if (cacheDerivative && delivery.publicAccessEnabled) {
     redirect.headers.set(
       "Server-Timing",
-      `drive-policy;dur=${policyMs.toFixed(1)}, drive-sign;dur=${(performance.now() - signingStartedAt).toFixed(1)}`,
+      reportDeliveryTiming(performance.now() - signingStartedAt),
     )
   }
-  if (signingDate && /-poster\.jpe?g$/i.test(objectKey)) {
+  if (stablePoster) {
     redirect.headers.append("Vary", "Sec-Fetch-Dest, Range")
-    if (method === "GET" && request.headers.get("Sec-Fetch-Dest") === "image" &&
-        !request.headers.has("Range")) {
+    if (inlinePosterKey) {
       const headers = new Headers(redirect.headers)
       headers.delete("Location")
       const posterStartedAt = performance.now()
-      const cacheKey = JSON.stringify([config.accountId, config.accessKeyId, bucket, objectKey])
-      const poster = await readInlinePoster(request, signedUrl, headers, cacheKey)
+      const poster = await readInlinePoster(request, signedUrl, headers, inlinePosterKey)
       const response = poster ?? redirect
       response.headers.append("Server-Timing", `drive-poster;dur=${(performance.now() - posterStartedAt).toFixed(1)}`)
       return response

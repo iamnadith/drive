@@ -227,9 +227,17 @@ test("only ordinary public derivative requests share a signing window", async ()
   assert.deepEqual(new Uint8Array(await inline.arrayBuffer()), Uint8Array.of(0xff, 0xd8, 0xff))
   assert.deepEqual(new Uint8Array(await concurrent.arrayBuffer()), Uint8Array.of(0xff, 0xd8, 0xff))
   assert.equal(concurrent.headers.get("Access-Control-Allow-Origin"), null)
-  const warm = await requestPoster()
+  const warmSigningCalls = signed.length
+  const warmPolicyReads = policyReads
+  const warm = await requestPoster({ Origin: "https://panel.example.com" })
   assert.equal(warm.status, 200)
+  assert.equal(warm.headers.get("Location"), null)
+  assert.equal(warm.headers.get("Access-Control-Allow-Origin"), "*")
+  assert.equal(warm.headers.get("Vary"), "Origin, Sec-Fetch-Dest, Range")
+  assert.match(warm.headers.get("Server-Timing"), /drive-sign;dur=0\.0/)
   await warm.body.cancel()
+  assert.equal(signed.length, warmSigningCalls)
+  assert.equal(policyReads, warmPolicyReads + 1)
   assert.equal(upstreamReads, 1)
 
   assert.equal((await requestPoster({ Range: "bytes=0-0" })).status, 302)
@@ -241,10 +249,12 @@ test("only ordinary public derivative requests share a signing window", async ()
   publicAccessEnabled = true
   signingWindow = "second"
   clockOffset = 21_000
+  const signingCallsBeforeRotation = signed.length
   const afterRotation = await requestPoster()
   assert.equal(afterRotation.status, 200)
   await afterRotation.body.cancel()
   assert.equal(upstreamReads, 1)
+  assert.equal(signed.length, signingCallsBeforeRotation)
 
   clockOffset = 61_000
   const renewed = await requestPoster()
