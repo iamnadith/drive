@@ -30,7 +30,8 @@ const MAX_CONCURRENT_POSTER_READS = 12
 const MAX_CACHED_POSTERS = 24
 const POSTER_CACHE_TTL_MS = 60_000
 const MAX_TRACKED_POSTER_ENDPOINTS = 64
-const pendingPosterReads = new Map<string, Promise<ArrayBuffer | undefined>>()
+type InlinePosterRead = { body?: ArrayBuffer; signedUrl?: string }
+const pendingPosterReads = new Map<string, Promise<InlinePosterRead>>()
 const cachedPosters = new Map<string, { body: ArrayBuffer; expiresAt: number }>()
 const posterReadFailures = new Map<string, { count: number; expiresAt: number }>()
 
@@ -92,26 +93,28 @@ function createInlinePosterResponse(body: ArrayBuffer, headers: Headers) {
   return new Response(body, { headers })
 }
 
-async function readInlinePoster(request: Request, cacheKey: string, getSignedUrl: () => Promise<string>) {
+async function readInlinePoster(request: Request, cacheKey: string, getSignedUrl: () => Promise<string>):
+  Promise<InlinePosterRead | undefined> {
   if (request.signal.aborted) return
   const cached = findCachedPoster(cacheKey)
-  if (cached) return cached
+  if (cached) return { body: cached }
   let pending = pendingPosterReads.get(cacheKey)
   if (!pending) {
     if (pendingPosterReads.size >= MAX_CONCURRENT_POSTER_READS) return
     // Reserve the slot before signing so overlapping requests share both the
     // signature and the download after passing their own policy checks.
-    pending = getSignedUrl().then(signedUrl => {
+    pending = getSignedUrl().then(async signedUrl => {
       const endpoint = new URL(signedUrl).origin
       const failures = posterReadFailures.get(endpoint)
       if (failures && failures.count >= POSTER_FAILURES_BEFORE_BACKOFF &&
-        failures.expiresAt > Date.now()) return
-      return fetchInlinePoster(signedUrl, endpoint, cacheKey)
+        failures.expiresAt > Date.now()) return { signedUrl }
+      const body = await fetchInlinePoster(signedUrl, endpoint, cacheKey)
+      return { signedUrl, body }
     }).finally(() => pendingPosterReads.delete(cacheKey))
     pendingPosterReads.set(cacheKey, pending)
   }
-  const body = await pending
-  if (!request.signal.aborted) return body
+  const result = await pending
+  return request.signal.aborted ? { signedUrl: result.signedUrl } : result
 }
 
 async function deliverStorageObject(
@@ -225,19 +228,21 @@ async function deliverStorageObject(
   })()
 
   let posterTiming: string | undefined
+  let poster: InlinePosterRead | undefined
   if (inlinePosterKey) {
     const posterStartedAt = performance.now()
-    const body = await readInlinePoster(request, inlinePosterKey, getSignedUrl)
+    poster = await readInlinePoster(request, inlinePosterKey, getSignedUrl)
     posterTiming = `drive-poster;dur=${Math.max(0, performance.now() - posterStartedAt - signingMs).toFixed(1)}`
-    if (body) {
+    if (poster?.body) {
       const headers = createStorageDeliveryHeaders(origin, configuredOrigins, STORAGE_DERIVATIVE_REDIRECT_CACHE_CONTROL)
       headers.append("Vary", "Sec-Fetch-Dest, Range")
       headers.set("Server-Timing", `${reportDeliveryTiming()}, ${posterTiming}`)
-      return createInlinePosterResponse(body, headers)
+      return createInlinePosterResponse(poster.body, headers)
     }
   }
 
-  const signedUrl = await getSignedUrl()
+  // If the inline transfer failed, its waiters can use the same signed redirect.
+  const signedUrl = poster?.signedUrl ?? await getSignedUrl()
   const redirect = createStorageDeliveryRedirect(
     signedUrl,
     request.headers.get("origin"),

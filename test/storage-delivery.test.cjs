@@ -269,9 +269,17 @@ test("only ordinary public derivative requests share a signing window", async ()
   upstream = () => new Response("<html>", {
     headers: { "Content-Type": "text/html", "Content-Length": "6" },
   })
-  const fallback = await requestPoster({}, "", "fallback-poster.jpg")
+  const signingCallsBeforeFallback = signed.length
+  const [fallback, concurrentFallback] = await Promise.all([
+    requestPoster({}, "", "fallback-poster.jpg"),
+    requestPoster({ Origin: "https://panel.example.com" }, "", "fallback-poster.jpg"),
+  ])
   assert.equal(fallback.status, 302)
   assert.equal(fallback.headers.get("Location"), "https://storage.example.test/signed/second/fallback-poster.jpg")
+  assert.equal(concurrentFallback.status, 302)
+  assert.equal(concurrentFallback.headers.get("Location"), fallback.headers.get("Location"))
+  assert.equal(concurrentFallback.headers.get("Access-Control-Allow-Origin"), "*")
+  assert.equal(signed.length, signingCallsBeforeFallback + 1)
   assert.equal(upstreamReads, 3)
 
   upstream = () => { throw new Error("upstream unavailable") }
