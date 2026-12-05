@@ -212,6 +212,8 @@ test("only ordinary public derivative requests share a signing window", async ()
     }),
     { params: Promise.resolve({ bucket: "media", key: [file] }) }
   )
+  const coldSigningCalls = signed.length
+  const coldPolicyReads = policyReads
   const [inline, concurrent] = await Promise.all([
     requestPoster({ Origin: "https://panel.example.com" }),
     requestPoster(),
@@ -227,6 +229,8 @@ test("only ordinary public derivative requests share a signing window", async ()
   assert.deepEqual(new Uint8Array(await inline.arrayBuffer()), Uint8Array.of(0xff, 0xd8, 0xff))
   assert.deepEqual(new Uint8Array(await concurrent.arrayBuffer()), Uint8Array.of(0xff, 0xd8, 0xff))
   assert.equal(concurrent.headers.get("Access-Control-Allow-Origin"), null)
+  assert.equal(signed.length, coldSigningCalls + 1)
+  assert.equal(policyReads, coldPolicyReads + 2)
   const warmSigningCalls = signed.length
   const warmPolicyReads = policyReads
   const warm = await requestPoster({ Origin: "https://panel.example.com" })
