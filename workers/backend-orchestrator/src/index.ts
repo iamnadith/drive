@@ -1,5 +1,6 @@
 import { Client } from "pg"
 import { AwsClient } from "aws4fetch"
+import { resolveCloudflareStorageAccount } from "../../../src/lib/cloudflare-account-token"
 
 type Env = {
   PANEL_URL: string
@@ -324,14 +325,12 @@ async function setState(db: Client, input: { status: string; orchestratorUrl?: s
 }
 
 async function resolveCloudflareAccount(account: AccountRow) {
-  const response = await fetchWithTimeout("https://api.cloudflare.com/client/v4/accounts", {
-    headers: { Authorization: `Bearer ${account.api_token}` },
+  const resolved = await resolveCloudflareStorageAccount(account.api_token, {
+    requireSingleAccount: account.api_token.startsWith("cfat_"),
+    request: fetchWithTimeout,
   })
-  const payload = await response.json().catch(() => ({})) as { result?: unknown; errors?: Array<{ message?: string }> }
-  if (!response.ok) throw new Error(payload.errors?.[0]?.message || `Cloudflare account lookup failed (${response.status})`)
-  const result = Array.isArray(payload.result) ? payload.result[0] : payload.result
-  if (!result || typeof result !== "object" || !("id" in result)) throw new Error(`No Cloudflare account found for ${account.label}`)
-  return { id: String((result as { id: unknown }).id), name: String((result as { name?: unknown }).name ?? account.label) }
+  if (!resolved.account) throw new Error(resolved.error)
+  return { id: resolved.account.id, name: resolved.account.name ?? account.label }
 }
 
 async function listBuckets(account: AccountRow) {

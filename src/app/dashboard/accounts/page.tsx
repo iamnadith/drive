@@ -291,7 +291,6 @@ export default function AccountsPage() {
   const [editTotpSecondsLeft, setEditTotpSecondsLeft] = React.useState<
     number | null
   >(null);
-  const [cloudflareAccountId, setCloudflareAccountId] = React.useState("");
   const [tokenStatus, setTokenStatus] = React.useState<
     "idle" | "checking" | "valid" | "invalid"
   >("idle");
@@ -543,7 +542,6 @@ export default function AccountsPage() {
     setPassword("");
     setTwoFactorSecret("");
     setApiToken("");
-    setCloudflareAccountId("");
     setR2AccessKeyId("");
     setR2SecretAccessKey("");
     setShowPassword(false);
@@ -590,7 +588,6 @@ export default function AccountsPage() {
           password,
           twoFactorSecret,
           apiToken: apiToken.trim(),
-          cloudflareAccountId: cloudflareAccountId.trim() || undefined,
           r2AccessKeyId,
           r2SecretAccessKey,
         }),
@@ -644,7 +641,7 @@ export default function AccountsPage() {
         const res = await fetch("/api/accounts/validate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ apiToken, cloudflareAccountId }),
+          body: JSON.stringify({ apiToken }),
           signal: controller.signal,
         });
         const data = await res.json();
@@ -672,7 +669,7 @@ export default function AccountsPage() {
       window.clearTimeout(timeoutId);
       controller.abort();
     };
-  }, [apiToken, cloudflareAccountId]);
+  }, [apiToken]);
 
   // Basic local validation for R2 key pair (non-empty)
   React.useEffect(() => {
@@ -1523,20 +1520,6 @@ export default function AccountsPage() {
                               {tokenMessage ||
                                 (tokenStatus === "checking" ? "Verifying token…" : null)}
                             </p>
-                          )}
-                          {!apiToken.trim().startsWith("cfut_") && (
-                            <>
-                              <Label htmlFor="add-cloudflare-account-id">
-                                Account ID for account-owned tokens
-                              </Label>
-                              <Input
-                                id="add-cloudflare-account-id"
-                                value={cloudflareAccountId}
-                                onChange={(event) => setCloudflareAccountId(event.target.value)}
-                                placeholder="32-character Cloudflare Account ID"
-                                autoComplete="off"
-                              />
-                            </>
                           )}
                         </div>
                         <div className="space-y-2">
