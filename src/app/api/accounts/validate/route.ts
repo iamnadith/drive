@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server"
+import { getCloudflareTokenAccountId, verifyCloudflareAccountToken } from "@/lib/cloudflare-account-token"
 import { requireAdmin } from "@/lib/server-auth"
 
 export async function POST(request: Request) {
@@ -6,16 +7,26 @@ export async function POST(request: Request) {
     const auth = await requireAdmin()
     if (!auth.ok) return auth.response
 
-    const body = await request.json()
-    const { apiToken } = body as {
-      apiToken?: string
+    const body = (await request.json()) as {
+      apiToken?: unknown
+      cloudflareAccountId?: unknown
     }
+    const apiToken = typeof body.apiToken === "string" ? body.apiToken.trim() : ""
+    const accountId = getCloudflareTokenAccountId(apiToken, body.cloudflareAccountId)
 
     if (!apiToken) {
       return NextResponse.json(
         { error: "API token is required" },
         { status: 400 }
       )
+    }
+
+    if (accountId !== undefined) {
+      const verified = await verifyCloudflareAccountToken(apiToken, accountId)
+      if (verified.error) {
+        return NextResponse.json({ validToken: false, error: verified.error })
+      }
+      return NextResponse.json({ validToken: true, accountIds: [accountId], tokenId: verified.tokenId })
     }
 
     const res = await fetch(

@@ -6,6 +6,7 @@ import {
   toDashboardAccountSummary,
 } from "@/lib/accounts-store"
 import { getRequestActivityContext, recordActivity } from "@/lib/activity-store"
+import { getCloudflareTokenAccountId, verifyCloudflareAccountToken } from "@/lib/cloudflare-account-token"
 import { requireAdmin } from "@/lib/server-auth"
 
 function errorMessage(error: unknown, fallback: string) {
@@ -41,7 +42,8 @@ export async function POST(request: Request) {
       email,
       password,
       twoFactorSecret,
-      apiToken,
+      apiToken: rawApiToken,
+      cloudflareAccountId: rawAccountId,
       r2AccessKeyId,
       r2SecretAccessKey,
       makeActive,
@@ -50,11 +52,14 @@ export async function POST(request: Request) {
       email?: string
       password?: string
       twoFactorSecret?: string
-      apiToken?: string
+      apiToken?: unknown
+      cloudflareAccountId?: unknown
       r2AccessKeyId?: string
       r2SecretAccessKey?: string
       makeActive?: boolean
     }
+    const apiToken = typeof rawApiToken === "string" ? rawApiToken.trim() : ""
+    const cloudflareAccountId = getCloudflareTokenAccountId(apiToken, rawAccountId)
 
     if (
       !label ||
@@ -74,12 +79,20 @@ export async function POST(request: Request) {
       )
     }
 
+    if (cloudflareAccountId !== undefined) {
+      const verified = await verifyCloudflareAccountToken(apiToken, cloudflareAccountId)
+      if (verified.error) {
+        return NextResponse.json({ error: verified.error }, { status: 400 })
+      }
+    }
+
     const account: CloudflareAccount = await createAccount({
       label,
       email,
       password,
       twoFactorSecret,
       apiToken,
+      cloudflareAccountId,
       r2AccessKeyId: r2AccessKeyId!,
       r2SecretAccessKey: r2SecretAccessKey!,
       makeActive,

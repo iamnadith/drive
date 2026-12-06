@@ -295,6 +295,7 @@ export async function createAccount(input: {
   password: string
   twoFactorSecret?: string
   apiToken: string
+  cloudflareAccountId?: string
   r2AccessKeyId: string
   r2SecretAccessKey: string
   makeActive?: boolean
@@ -332,10 +333,10 @@ export async function createAccount(input: {
         id,label,email,password,two_factor_secret,api_token,r2_access_key_id,r2_secret_access_key,
         cloudflare_account_id,cloudflare_account_name,status,last_migrated,total_buckets,total_objects,
         total_bytes,last_synced_at,sync_status,sync_message
-      ) values ($1,$2,$3,$4,$5,$6,$7,$8,null,null,$9,'-',0,0,0,null,'idle',null)
+      ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,null,$10,'-',0,0,0,null,'idle',null)
       returning *
     `, [crypto.randomUUID(), normalizedLabel, normalizedEmail, input.password, input.twoFactorSecret?.trim() || null,
-      input.apiToken, input.r2AccessKeyId, input.r2SecretAccessKey, status])
+      input.apiToken, input.r2AccessKeyId, input.r2SecretAccessKey, input.cloudflareAccountId ?? null, status])
     if (!rows[0]) throw new Error("Failed to create Cloudflare account")
     return rows[0]
   })

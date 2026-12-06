@@ -291,6 +291,7 @@ export default function AccountsPage() {
   const [editTotpSecondsLeft, setEditTotpSecondsLeft] = React.useState<
     number | null
   >(null);
+  const [cloudflareAccountId, setCloudflareAccountId] = React.useState("");
   const [tokenStatus, setTokenStatus] = React.useState<
     "idle" | "checking" | "valid" | "invalid"
   >("idle");
@@ -542,6 +543,7 @@ export default function AccountsPage() {
     setPassword("");
     setTwoFactorSecret("");
     setApiToken("");
+    setCloudflareAccountId("");
     setR2AccessKeyId("");
     setR2SecretAccessKey("");
     setShowPassword(false);
@@ -587,7 +589,8 @@ export default function AccountsPage() {
           email,
           password,
           twoFactorSecret,
-          apiToken,
+          apiToken: apiToken.trim(),
+          cloudflareAccountId: cloudflareAccountId.trim() || undefined,
           r2AccessKeyId,
           r2SecretAccessKey,
         }),
@@ -625,46 +628,6 @@ export default function AccountsPage() {
     }
   };
 
-  const handleValidateToken = async () => {
-    if (!apiToken.trim()) {
-      setTokenStatus("idle");
-      setTokenMessage(null);
-      return;
-    }
-
-    try {
-      setTokenStatus("checking");
-      setTokenMessage(null);
-      const res = await fetch("/api/accounts/validate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ apiToken }),
-      });
-      const data = await res.json();
-      if (!res.ok || data.validToken === false) {
-        setTokenStatus("invalid");
-        setTokenMessage(data.error || "Token is not valid");
-        return;
-      }
-      const accounts: string[] = data.accountIds ?? [];
-      setTokenStatus("valid");
-      if (accounts.length > 0) {
-        setTokenMessage(
-          `Token verified for account${accounts.length > 1 ? "s" : ""}: ${accounts.join(
-            ", ",
-          )}`,
-        );
-      } else {
-        setTokenMessage("Token verified");
-      }
-    } catch (err: any) {
-      console.error(err);
-      setTokenStatus("invalid");
-      setTokenMessage(err?.message || "Unable to verify token");
-    }
-  };
-
-  // Auto-validate API token when it changes
   React.useEffect(() => {
     if (!apiToken.trim()) {
       setTokenStatus("idle");
@@ -672,12 +635,44 @@ export default function AccountsPage() {
       return;
     }
 
-    const timeoutId = window.setTimeout(() => {
-      handleValidateToken();
+    const controller = new AbortController();
+    setTokenStatus("checking");
+    setTokenMessage(null);
+
+    const timeoutId = window.setTimeout(async () => {
+      try {
+        const res = await fetch("/api/accounts/validate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ apiToken, cloudflareAccountId }),
+          signal: controller.signal,
+        });
+        const data = await res.json();
+        if (controller.signal.aborted) return;
+        if (!res.ok || data.validToken !== true) {
+          setTokenStatus("invalid");
+          setTokenMessage(data.error || "Token is not valid");
+          return;
+        }
+        const accounts: string[] = data.accountIds ?? [];
+        setTokenStatus("valid");
+        setTokenMessage(
+          accounts.length > 0
+            ? `Token verified for account${accounts.length > 1 ? "s" : ""}: ${accounts.join(", ")}`
+            : "Token verified",
+        );
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        setTokenStatus("invalid");
+        setTokenMessage(error instanceof Error ? error.message : "Unable to verify token");
+      }
     }, 700);
 
-    return () => window.clearTimeout(timeoutId);
-  }, [apiToken]);
+    return () => {
+      window.clearTimeout(timeoutId);
+      controller.abort();
+    };
+  }, [apiToken, cloudflareAccountId]);
 
   // Basic local validation for R2 key pair (non-empty)
   React.useEffect(() => {
@@ -1438,7 +1433,10 @@ export default function AccountsPage() {
                             </p>
                             <ol className="space-y-1 list-decimal list-inside">
                               <li>Open Cloudflare dashboard and log in.</li>
-                              <li>Go to Profile ? API Tokens.</li>
+                              <li>
+                                Use My Profile → API Tokens for a user token, or
+                                Manage Account → Account API Tokens for an account-owned token.
+                              </li>
                               <li>
                                 Create a token with R2 Storage read/write and
                                 Account Analytics read access so the panel can
@@ -1463,7 +1461,7 @@ export default function AccountsPage() {
                         <div className="space-y-2">
                           <div className="flex items-center justify-between gap-2">
                             <Label htmlFor="apiToken">
-                              Cloudflare account API token
+                              Cloudflare API token
                             </Label>
                             <div className="flex gap-1 text-[11px]">
                               <button
@@ -1515,16 +1513,30 @@ export default function AccountsPage() {
                           {tokenStatus !== "idle" && (
                             <p
                               className={
-                                tokenStatus === "valid"
-                                  ? "text-[11px] text-emerald-500"
-                                  : "text-[11px] text-red-500"
+                                tokenStatus === "invalid"
+                                  ? "text-[11px] text-red-500"
+                                  : tokenStatus === "valid"
+                                    ? "text-[11px] text-emerald-500"
+                                    : "text-[11px] text-muted-foreground"
                               }
                             >
                               {tokenMessage ||
-                                (tokenStatus === "valid"
-                                  ? "Token looks valid."
-                                  : "Token is not valid.")}
+                                (tokenStatus === "checking" ? "Verifying token…" : null)}
                             </p>
+                          )}
+                          {!apiToken.trim().startsWith("cfut_") && (
+                            <>
+                              <Label htmlFor="add-cloudflare-account-id">
+                                Account ID for account-owned tokens
+                              </Label>
+                              <Input
+                                id="add-cloudflare-account-id"
+                                value={cloudflareAccountId}
+                                onChange={(event) => setCloudflareAccountId(event.target.value)}
+                                placeholder="32-character Cloudflare Account ID"
+                                autoComplete="off"
+                              />
+                            </>
                           )}
                         </div>
                         <div className="space-y-2">
