@@ -132,6 +132,7 @@ test("only ordinary public derivative requests share a signing window", async ()
     static now() { return Date.now() + clockOffset }
   }
   let policyReads = 0
+  const immediatePolicyReads = []
   let upstreamReads = 0
   let upstream = () => new Response(Uint8Array.of(0xff, 0xd8, 0xff), {
     headers: { "Content-Type": "image/jpeg", "Content-Length": "3" },
@@ -139,8 +140,9 @@ test("only ordinary public derivative requests share a signing window", async ()
   const dependencies = {
     "next/server": { NextResponse: Response },
     "@/lib/storage-delivery-context": {
-      getStorageDeliveryContext: async () => {
+      getStorageDeliveryContext: async (bucket, immediate) => {
         policyReads++
+        if (immediate) immediatePolicyReads.push(bucket)
         return {
           accountId: "account",
           cloudflareAccountId: "r2",
@@ -179,6 +181,7 @@ test("only ordinary public derivative requests share a signing window", async ()
   for (const [file, query, isPublic, reuseDate, reportsTiming] of [
     ["cover-poster.jpg", "", true, true, true],
     ["clip-preview.mp4", "", true, true, true],
+    ["clip-hls.m3u8", "", true, true, true],
     ["cover-poster.jpg", "?previewRetry=1", true, false, true],
     ["cover-poster.jpg", "?download=1", true, false, false],
     ["cover-poster.jpg", "", false, false, false],
@@ -203,7 +206,16 @@ test("only ordinary public derivative requests share a signing window", async ()
       assert.ok(remainingMs > 870_000)
     }
   }
-  assert.equal(policyReads, 6)
+  assert.equal(policyReads, 7)
+  assert.deepEqual(immediatePolicyReads, ["media"])
+  const playlistPreflight = await route.exports.OPTIONS(
+    new Request("https://drive.test/storage/media/clip-hls.m3u8", {
+      method: "OPTIONS", headers: { Origin: "https://panel.example.com" },
+    }),
+    { params: Promise.resolve({ bucket: "media", key: ["clip-hls.m3u8"] }) },
+  )
+  assert.equal(playlistPreflight.status, 204)
+  assert.deepEqual(immediatePolicyReads, ["media", "media"])
   assert.equal(upstreamReads, 0)
 
   const requestPoster = (headers = {}, query = "", file = "cover-poster.jpg") => route.exports.GET(

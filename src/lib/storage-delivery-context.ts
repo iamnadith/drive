@@ -20,7 +20,10 @@ type CachedContext = { revision: string; context: DeliveryContext }
 
 const deliveryContexts = new Map<string, CachedContext>()
 const MAX_CACHED_BUCKETS = 256
-const pendingDeliveryReads = new Map<string, Promise<DeliveryContext | null>>()
+const pendingDeliveryReads = new Map<string, {
+  result: Promise<DeliveryContext | null>
+  start: () => void
+}>()
 const DELIVERY_READ_BATCH_MS = 16
 
 // One statement reads the active account and all inputs to the effective
@@ -62,21 +65,35 @@ const readDeliveryContext = `
   from versioned
 `
 
-export function getStorageDeliveryContext(bucketName: string): Promise<DeliveryContext | null> {
+export function getStorageDeliveryContext(
+  bucketName: string,
+  immediate = false,
+): Promise<DeliveryContext | null> {
   const pending = pendingDeliveryReads.get(bucketName)
-  if (pending) return pending
+  if (pending) {
+    if (immediate) pending.start()
+    return pending.result
+  }
   if (pendingDeliveryReads.size >= MAX_CACHED_BUCKETS) return loadStorageDeliveryContext(bucketName)
 
   // Let thumbnail requests that arrive within one frame share a snapshot.
   // Remove the batch before starting SQL so a later request cannot join a
   // read that may have captured permissions before that request arrived.
-  const batch = new Promise<void>((resolve) => setTimeout(resolve, DELIVERY_READ_BATCH_MS))
+  let release!: () => void
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const result = new Promise<void>((resolve) => { release = resolve })
     .then(() => {
       pendingDeliveryReads.delete(bucketName)
       return loadStorageDeliveryContext(bucketName)
     })
-  pendingDeliveryReads.set(bucketName, batch)
-  return batch
+  const start = () => {
+    clearTimeout(timer)
+    release()
+  }
+  pendingDeliveryReads.set(bucketName, { result, start })
+  if (immediate) start()
+  else timer = setTimeout(start, DELIVERY_READ_BATCH_MS)
+  return result
 }
 
 async function loadStorageDeliveryContext(bucketName: string): Promise<DeliveryContext | null> {

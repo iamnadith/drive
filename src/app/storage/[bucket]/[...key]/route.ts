@@ -34,6 +34,7 @@ type InlinePosterRead = { body?: ArrayBuffer; signedUrl?: string }
 const pendingPosterReads = new Map<string, Promise<InlinePosterRead>>()
 const cachedPosters = new Map<string, { body: ArrayBuffer; expiresAt: number }>()
 const posterReadFailures = new Map<string, { count: number; expiresAt: number }>()
+const isPlaybackPlaylist = (key: string) => /\.m3u8$/i.test(key)
 
 async function fetchInlinePoster(signedUrl: string, endpoint: string, cacheKey: string) {
   try {
@@ -130,7 +131,8 @@ async function deliverStorageObject(
   }
 
   const policyStartedAt = performance.now()
-  const delivery = await getStorageDeliveryContext(bucket)
+  // A player needs its playlist before it can request any segments.
+  const delivery = await getStorageDeliveryContext(bucket, isPlaybackPlaylist(objectKey))
   const policyMs = performance.now() - policyStartedAt
   if (!delivery?.cloudflareAccountId || !delivery.r2AccessKeyId || !delivery.r2SecretAccessKey) {
     return NextResponse.json({ error: "Active Cloudflare account is missing R2 credentials" }, { status: 400 })
@@ -280,10 +282,10 @@ export async function OPTIONS(
   request: Request,
   context: { params: Promise<{ bucket: string; key: string[] }> }
 ) {
-  const { bucket } = await context.params
+  const { bucket, key } = await context.params
   const origin = request.headers.get("origin")
   const configuredOrigins = origin
-    ? (await getStorageDeliveryContext(bucket))?.configuredOrigins
+    ? (await getStorageDeliveryContext(bucket, isPlaybackPlaylist(key.at(-1) ?? "")))?.configuredOrigins
     : undefined
   if (!isStorageDeliveryOriginAllowed(origin, configuredOrigins)) {
     return NextResponse.json({ error: "Request origin is not allowed for this bucket" }, { status: 403 })

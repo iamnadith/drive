@@ -109,3 +109,26 @@ test("same-bucket bursts share one policy read and later requests start a new sn
   assert.equal(readCount, 2)
   assert.ok(results.every((context) => context.publicAccessEnabled))
 })
+
+test("a playlist starts the queued policy read immediately and shares it with posters", async () => {
+  let readCount = 0
+  const getContext = loadContext(async () => {
+    readCount++
+    return { rows: [] }
+  })
+
+  const poster = getContext("media")
+  await Promise.resolve()
+  assert.equal(readCount, 0)
+
+  const playlist = getContext("media", true)
+  assert.strictEqual(playlist, poster)
+  await Promise.resolve()
+  assert.equal(readCount, 1)
+  await playlist
+
+  const nextPlaylist = getContext("media", true)
+  await Promise.resolve()
+  assert.equal(readCount, 2)
+  await nextPlaylist
+})
