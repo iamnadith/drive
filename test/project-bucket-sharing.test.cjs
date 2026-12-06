@@ -3,6 +3,7 @@ const assert = require("node:assert/strict")
 const fs = require("node:fs")
 const path = require("node:path")
 const test = require("node:test")
+const ts = require("typescript")
 
 const root = path.join(__dirname, "..")
 const read = (relativePath) => fs.readFileSync(path.join(root, relativePath), "utf8")
@@ -18,6 +19,47 @@ test("bucket assignments allow the same bucket across multiple projects", () => 
     assert.doesNotMatch(source, /create unique index[^;]*drive_projects_bucket_name_key/i)
   }
   assert.match(read("src/lib/projects-store.ts"), /export async function ensureProjectSchema\(\) \{\s+await ensureDriveSchema\(\)/)
+})
+
+test("project API delivery checks only the requested bucket and observes revocation on the next request", async () => {
+  const load = (file, modules) => {
+    const { outputText } = ts.transpileModule(read(file), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    })
+    const exports = {}
+    new Function("require", "exports", outputText)((name) => modules[name] ?? require(name), exports)
+    return exports
+  }
+  const queries = []
+  let assigned = true
+  const projects = load("src/lib/projects-store.ts", {
+    "./db": {
+      ensureDriveSchema: async () => {},
+      queryDb: async (sql, values) => {
+        queries.push({ sql, values })
+        return { rows: [{ assigned }] }
+      },
+    },
+  })
+  const { resolveProjectBucketName } = load("src/lib/project-api-auth.ts", {
+    "next/server": { NextResponse: { json: Response.json } },
+    "./accounts-store": {},
+    "./projects-store": projects,
+    "./r2-s3": {},
+  })
+  const project = { id: "internal-project-id", projectId: "public-project-id", bucketName: "primary" }
+  assert.deepEqual(await resolveProjectBucketName(project, "secondary"), { bucketName: "secondary" })
+
+  assigned = false
+  const rejected = await resolveProjectBucketName(project, "secondary")
+  assert.equal(rejected.response.status, 403)
+  assert.deepEqual(queries.map(({ values }) => values), [
+    ["internal-project-id", "secondary"], ["internal-project-id", "secondary"],
+  ])
+  for (const { sql } of queries) {
+    assert.match(sql, /select exists\s*\(\s*select 1 from drive_project_bucket_assignments/i)
+    assert.match(sql, /where project_id = \$1 and bucket_name = \$2/i)
+  }
 })
 
 test("shared bucket policy resolution considers every assigned project", () => {

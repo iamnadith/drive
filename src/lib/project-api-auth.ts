@@ -2,7 +2,7 @@ import { NextResponse } from "next/server"
 import { getActiveAccount, type CloudflareAccount } from "./accounts-store"
 import {
   authorizeProjectApiKey,
-  listProjectBuckets,
+  hasProjectBucketAssignment,
   validateProjectApiKey,
   type Project,
   type ProjectPermission,
@@ -184,9 +184,7 @@ export async function resolveProjectBucketName(
 
   // Assignment revocation is an authorization boundary. Read it directly so
   // unlinking a bucket takes effect immediately across all app instances.
-  const bucketNames = (await listProjectBuckets(project.id)).map((bucket) => bucket.bucketName)
-  const isAssigned = bucketNames.some((bucketName) => bucketName === selectedBucketName)
-  if (!isAssigned) {
+  if (!(await hasProjectBucketAssignment(project.id, selectedBucketName))) {
     return {
       response: NextResponse.json(
         { error: "Requested bucket is not assigned to this project" },

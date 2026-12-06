@@ -649,6 +649,18 @@ export async function listProjectBucketsById(projectId: string) {
   return rows.map(mapProjectBucketAssignment)
 }
 
+export async function hasProjectBucketAssignment(projectId: string, bucketName: string) {
+  await ensureProjectSchema()
+  const { rows } = await queryDb<{ assigned: boolean }>(
+    `select exists (
+      select 1 from drive_project_bucket_assignments
+      where project_id = $1 and bucket_name = $2
+    ) as assigned`,
+    [projectId, bucketName]
+  )
+  return rows[0]?.assigned === true
+}
+
 export async function getProjectBucketManagementData(identifier: string) {
   await ensureProjectSchema()
   const { rows } = await queryDb<ProjectRow & {
